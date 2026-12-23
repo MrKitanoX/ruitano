@@ -1,6 +1,6 @@
 [package]
 name = "nitido-setup"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Instalador do RUITANO: um único EXE com tudo dentro"
 
