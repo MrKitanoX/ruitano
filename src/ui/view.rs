@@ -6,8 +6,8 @@ use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 
 pub struct Hero { title: &'static str, sub: &'static str, pub bg: Color32, pub fg: Color32, pub fg2: Color32, raw: Color32, meter: bool }
 
-struct Notice { title: &'static str, body: &'static str, button: &'static str, act: Act }
-enum Act { Restart, Privacy, Sound, Comm, Cable }
+struct Notice { title: &'static str, body: String, button: &'static str, act: Act }
+enum Act { Restart, Privacy, Sound, Comm, Recording, Cable }
 
 fn stem(exe: &str) -> &str { exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe) }
 fn meaning(v: u32) -> &'static str {
@@ -35,6 +35,7 @@ impl Model {
         let (title, sub, good) = if stopped { ("Parado", "O microfone não está sendo processado.", false) }
             else if blocked { ("Sem acesso", "O Windows não deixa usar o microfone.", false) }
             else if nomic { ("Sem microfone", "Nenhum microfone encontrado.", false) }
+            else if nocable && self.lists().cable.as_ref().is_some_and(|c| c.off.is_some()) { ("Quase pronto", "O microfone virtual está desativado.", false) }
             else if nocable { ("Quase pronto", "Falta o microfone virtual.", false) }
             else if muted { ("Microfone mudo", "Ninguém ouve sua voz. Os sons que você tocar continuam.", false) }
             else if self.status() == Status::Starting { ("Ligando", "Só um instante.", self.cfg.enabled) }
@@ -203,21 +204,24 @@ impl App {
         let (stopped, blocked, nomic, nocable) = self.m.trouble();
         let mut v = Vec::new();
         if stopped {
-            v.push(Notice { title: "O RUITANO parou de funcionar", body: "Sem ele, ninguém ouve você na call.", button: "Religar", act: Act::Restart });
+            v.push(Notice { title: "O RUITANO parou de funcionar", body: "Sem ele, ninguém ouve você na call.".into(), button: "Religar", act: Act::Restart });
         } else {
-            if blocked { v.push(Notice { title: "Microfone bloqueado no Windows", body: "Ative “Acesso ao microfone” e “Permitir que aplicativos da área de trabalho acessem seu microfone”.", button: "Abrir privacidade", act: Act::Privacy }); }
-            if nomic { v.push(Notice { title: "Nenhum microfone encontrado", body: "Conecte um microfone. O RUITANO começa sozinho quando ele aparecer.", button: "Ver entradas de som", act: Act::Sound }); }
-            if nocable { v.push(Notice { title: "Falta instalar o VB-CABLE", body: "É o microfone virtual que leva sua voz para a call, feito pela VB-Audio. Baixe no site, extraia a pasta, abra o VBCABLE_Setup_x64 como administrador e reinicie o PC. O RUITANO o encontra sozinho.", button: "Abrir site do VB-CABLE", act: Act::Cable }); }
+            if blocked { v.push(Notice { title: "Microfone bloqueado no Windows", body: "Ative “Acesso ao microfone” e “Permitir que aplicativos da área de trabalho acessem seu microfone”.".into(), button: "Abrir privacidade", act: Act::Privacy }); }
+            if nomic { v.push(Notice { title: "Nenhum microfone encontrado", body: "Conecte um microfone. O RUITANO começa sozinho quando ele aparecer.".into(), button: "Ver entradas de som", act: Act::Sound }); }
+            if let Some((name, out)) = lists.cable.as_ref().and_then(|c| c.off.as_ref()).filter(|_| nocable) {
+                let tab = if *out { "Reprodução" } else { "Gravação" };
+                v.push(Notice { title: "O microfone virtual está desativado", body: format!("Sua voz não chega à call. No painel de som, aba {tab}, clique com o botão direito na lista e marque “Mostrar Dispositivos Desabilitados”. Depois, clique com o botão direito em “{name}” e escolha “Habilitar”."), button: "Abrir painel de som", act: if *out { Act::Comm } else { Act::Recording } });
+            } else if nocable { v.push(Notice { title: "Falta instalar o VB-CABLE", body: "É o microfone virtual que leva sua voz para a call, feito pela VB-Audio. Baixe no site, extraia a pasta, abra o VBCABLE_Setup_x64 como administrador e reinicie o PC. O RUITANO o encontra sozinho.".into(), button: "Abrir site do VB-CABLE", act: Act::Cable }); }
             if lists.cable.as_ref().is_some_and(|c| c.installed && c.only_comm) {
-                v.push(Notice { title: "Falta trocar a saída de comunicações", body: "O som das calls ainda está indo para o microfone virtual. No painel de som, clique com o botão direito no seu fone e escolha “Definir como Dispositivo de Comunicação Padrão”.", button: "Abrir painel de som", act: Act::Comm });
+                v.push(Notice { title: "Falta trocar a saída de comunicações", body: "O som das calls ainda está indo para o microfone virtual. No painel de som, clique com o botão direito no seu fone e escolha “Definir como Dispositivo de Comunicação Padrão”.".into(), button: "Abrir painel de som", act: Act::Comm });
             } else if lists.cable.as_ref().is_some_and(|c| c.installed && c.is_default_output) {
-                v.push(Notice { title: "O som do PC está indo para o microfone virtual", body: "Você pode ficar sem ouvir o PC ou a call. No Windows, escolha seu fone ou caixa de som como saída padrão e de comunicações.", button: "Escolher saída", act: Act::Sound });
+                v.push(Notice { title: "O som do PC está indo para o microfone virtual", body: "Você pode ficar sem ouvir o PC ou a call. No Windows, escolha seu fone ou caixa de som como saída padrão e de comunicações.".into(), button: "Escolher saída", act: Act::Sound });
             }
         }
         for (i, n) in v.into_iter().enumerate() {
             let w = ui.available_width();
             let t = galley(ui, n.title, theme::strong(14.5), p.warn_fg, w - PAD * 2.0, 2);
-            let b = galley(ui, n.body, theme::body(13.0), p.warn_fg, w - PAD * 2.0, 5);
+            let b = galley(ui, &n.body, theme::body(13.0), p.warn_fg, w - PAD * 2.0, 6);
             let (th, bh) = (t.size().y, b.size().y);
             let (r, _) = ui.allocate_exact_size(vec2(w, th + bh + 74.0), Sense::hover());
             ui.painter().rect_filled(r, 0.0, p.warn_bg);
@@ -232,6 +236,7 @@ impl App {
                     Act::Privacy => sys::open_settings("ms-settings:privacy-microphone"),
                     Act::Sound => sys::open_settings("ms-settings:sound"),
                     Act::Comm => sys::open_settings(sys::SOUND_PANEL),
+                    Act::Recording => sys::open_settings(sys::RECORDING_PANEL),
                     Act::Cable => sys::open_settings(super::CABLE_SITE),
                 }
             }

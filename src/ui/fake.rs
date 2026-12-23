@@ -36,7 +36,7 @@ impl Fake {
         let apps = [("Spotify.exe", "Spotify", true), ("chrome.exe", "Google Chrome", true), ("vlc.exe", "VLC media player", false)]
             .iter().enumerate().map(|(i, a)| AppInfo { exe: a.0.into(), title: a.1.into(), pid: i as u32 + 10, playing: a.2 }).collect();
         Lists { ready: true, apps_ready: true, autostart: false, mics, apps, blocked: self.is("blocked"),
-            cable: Some(CableInfo { installed: !self.no_cable(), renamed: Some(!self.is("cabo-original")), mic_name: if self.is("cabo-original") { "CABLE Output (VB-Audio Virtual Cable)" } else { "RUITANO Microfone (VB-Audio Virtual Cable)" }.into(), is_default_output: self.is("mute") || self.is("comm"), only_comm: self.is("comm") }) }
+            cable: Some(CableInfo { installed: !self.no_cable(), renamed: Some(!self.is("cabo-original")), mic_name: if self.is("cabo-original") { "CABLE Output (VB-Audio Virtual Cable)" } else { "RUITANO Microfone (VB-Audio Virtual Cable)" }.into(), is_default_output: self.is("mute") || self.is("comm"), only_comm: self.is("comm"), off: self.0.starts_with("offcable").then(|| ("RUITANO Entrada".into(), true)) }) }
     }
     pub fn feed(self, sh: &'static Shared) {
         let st = match self.0.as_str() { _ if self.no_cable() => Status::NoCable, "off" => Status::Bypass, "blocked" => Status::MicBlocked, "nomic" => Status::NoMic, _ => Status::Running };

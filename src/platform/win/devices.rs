@@ -79,9 +79,10 @@ fn classify(name: &str, adapter: &str, bus: &str, hw: &str) -> Kind {
     Kind::Real
 }
 
-fn endpoints(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Endpoint>> {
+fn endpoints(en: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Endpoint>> { endpoints_in(en, flow, DEVICE_STATE_ACTIVE) }
+fn endpoints_in(en: &IMMDeviceEnumerator, flow: EDataFlow, state: DEVICE_STATE) -> Result<Vec<Endpoint>> {
     unsafe {
-        let c = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let c = en.EnumAudioEndpoints(flow, state)?;
         let mut v = Vec::new();
         for i in 0..c.GetCount()? {
             // Um dispositivo pode sumir no meio da enumeração: pula só ele.
@@ -192,6 +193,20 @@ fn pick_mics(capture: &[Endpoint], defaults: [Option<String>; 2]) -> Vec<Device>
     real.iter().enumerate().map(|(i, e)| Device { id: e.id.clone(), name: e.name.clone(), is_default: i == def }).collect()
 }
 
+/// Cabo instalado que não funciona porque alguém desativou um dos lados no Windows: (nome, é a saída?).
+/// `on` = ativos, `off` = desativados; cada par é (saídas, microfones).
+fn disabled_side(on: [&[Endpoint]; 2], off: [&[Endpoint]; 2]) -> Option<(String, bool)> {
+    if pick_cable(on[0], on[1]).is_some() { return None }
+    let c = pick_cable(&[on[0], off[0]].concat(), &[on[1], off[1]].concat())?;
+    let find = |l: &[Endpoint], id: &str| l.iter().find(|e| e.id == id).map(|e| e.name.split(" (").next().unwrap_or("").to_string());
+    find(off[0], &c.render_id).map(|n| (n, true)).or_else(|| find(off[1], &c.mic_id).map(|n| (n, false)))
+}
+fn find_disabled(en: &IMMDeviceEnumerator) -> Option<(String, bool)> {
+    let l = |flow, st| endpoints_in(en, flow, st).ok();
+    let (a, b) = (DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED);
+    disabled_side([&l(eRender, a)?, &l(eCapture, a)?], [&l(eRender, b)?, &l(eCapture, b)?])
+}
+
 pub(super) fn scan(en: &IMMDeviceEnumerator) -> Result<Snapshot> {
     let (r, c) = (endpoints(en, eRender)?, endpoints(en, eCapture)?);
     Ok(Snapshot {
@@ -214,16 +229,16 @@ pub fn list_mics() -> Vec<Device> {
 
 pub fn cable_info() -> CableInfo {
     let _c = Com::new();
-    let none = CableInfo { installed: false, mic_name: String::new(), is_default_output: false, only_comm: false, renamed: None };
+    let none = CableInfo { installed: false, mic_name: String::new(), is_default_output: false, only_comm: false, renamed: None, off: None };
     let Ok(en) = enumerator() else { return none };
-    let Some(c) = scan(&en).ok().and_then(|s| s.cable) else { return none };
+    let Some(c) = scan(&en).ok().and_then(|s| s.cable) else { return CableInfo { off: find_disabled(&en), ..none } };
     let f = fold(&c.mic_name);
     let renamed = (!f.contains("nitido")).then(|| f.starts_with(OURS));
     let id = Some(c.render_id);
     // O padrão de comunicações também conta: a voz dos outros iria para o cabo e voltaria para a call.
     let is = |r| default_id(&en, eRender, r) == id;
     let (main, comm) = (is(eConsole) || is(eMultimedia), is(eCommunications));
-    CableInfo { installed: true, mic_name: c.mic_name, is_default_output: main || comm, only_comm: comm && !main, renamed }
+    CableInfo { installed: true, mic_name: c.mic_name, is_default_output: main || comm, only_comm: comm && !main, renamed, off: None }
 }
 
 #[cfg(test)]
@@ -246,6 +261,22 @@ mod tests {
         assert_eq!(k("Renomeado (Qualquer)", "root", "vbaudiovacwdm;"), Kind::VbCable);
         assert_eq!(k("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "root", "vbaudiovmvaiowdm;"), Kind::OtherVirtual);
     }
+    #[test]
+    fn cabo_desativado() {
+        let (r, m) = (ep("r", "RUITANO Entrada (VB-Audio Virtual Cable)", "v", 1, "root", ""), ep("m", "RUITANO Microfone (VB-Audio Virtual Cable)", "v", 4, "root", ""));
+        let (r, m) = (std::slice::from_ref(&r), std::slice::from_ref(&m));
+        assert_eq!(disabled_side([r, m], [&[], &[]]), None);
+        assert_eq!(disabled_side([&[], m], [r, &[]]), Some(("RUITANO Entrada".into(), true)));
+        assert_eq!(disabled_side([r, &[]], [&[], m]), Some(("RUITANO Microfone".into(), false)));
+        assert_eq!(disabled_side([&[], &[]], [r, m]), Some(("RUITANO Entrada".into(), true)));
+        assert_eq!(disabled_side([&[], &[]], [&[], &[]]), None, "sem cabo: falta instalar");
+        let mic = ep("x", "Mixagem estéreo (Realtek(R) Audio)", "h", 4, "hdaudio", "");
+        assert_eq!(disabled_side([&[], &[]], [&[], &[mic]]), None);
+    }
+    /// Só lê a lista de dispositivos deste PC.
+    #[test]
+    #[ignore = "depende do PC"]
+    fn cabo_deste_pc() { println!("{:?}", cable_info()); }
     #[test]
     fn prefere_o_proprio() {
         let vb = [ep("r16", "CABLE In 16 Ch (VB-Audio Virtual Cable)", "v", 1, "root", ""), ep("rv", "CABLE Input (VB-Audio Virtual Cable)", "v", 1, "root", "")];

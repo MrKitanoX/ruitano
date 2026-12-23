@@ -15,14 +15,16 @@ mod imp {
 
     /// Painel de som classico: so ele separa a saida padrao da de comunicacoes num clique.
     pub const SOUND_PANEL: &str = "mmsys.cpl";
+    pub const RECORDING_PANEL: &str = "mmsys.cpl,,1";
     /// So aceita enderecos fixos do programa: `ms-settings:`, o painel de som e paginas https, nunca texto vindo de fora.
     pub fn open_settings(uri: &'static str) {
-        if !uri.starts_with("ms-settings:") && !uri.starts_with("https://") && uri != SOUND_PANEL { return; }
+        if !uri.starts_with("ms-settings:") && !uri.starts_with("https://") && uri != SOUND_PANEL && uri != RECORDING_PANEL { return; }
         // o Shell pede uma thread COM do tipo STA; a da janela nao inicia o COM
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             // o painel de controle do sistema, e nao um arquivo de mesmo nome na pasta do programa
             if uri == SOUND_PANEL { ShellExecuteW(None, w!("open"), w!("control.exe"), w!("mmsys.cpl,,0"), PCWSTR::null(), SW_SHOWNORMAL); }
+            else if uri == RECORDING_PANEL { ShellExecuteW(None, w!("open"), w!("control.exe"), w!("mmsys.cpl,,1"), PCWSTR::null(), SW_SHOWNORMAL); }
             else { ShellExecuteW(None, w!("open"), &HSTRING::from(uri), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
             CoUninitialize();
         });
@@ -295,6 +297,7 @@ mod imp {
     pub fn present(_: isize, _: &Raster, _: Option<Px>) {}
     pub fn exit_within(_: std::time::Duration) {}
     pub const SOUND_PANEL: &str = "mmsys.cpl";
+    pub const RECORDING_PANEL: &str = "mmsys.cpl,,1";
     pub fn open_settings(_: &'static str) {}
     pub fn copy_text(_: &str) -> bool { false }
     pub fn show_text(_: &str, _: &str) -> bool { false }
