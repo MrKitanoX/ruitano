@@ -1,0 +1,14 @@
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device { pub id: String, pub name: String, pub is_default: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppInfo { pub exe: String, pub title: String, pub pid: u32, pub playing: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub struct CableInfo { pub installed: bool, /** nome que o usuario escolhe no Discord etc. */ pub mic_name: String, /** cabo virou a saida padrao: PC fica mudo */ pub is_default_output: bool, /** so a de comunicacoes */ pub only_comm: bool, /** VB-CABLE com o nome RUITANO? None = nao da para trocar */ pub renamed: Option<bool> }
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::*;
+#[cfg(not(windows))]
+mod fake;
+#[cfg(not(windows))]
+pub use fake::*;

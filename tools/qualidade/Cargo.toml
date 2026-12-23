@@ -1,0 +1,24 @@
+[package]
+name = "qualidade"
+version = "0.1.0"
+edition = "2021"
+default-run = "qualidade"
+[features]
+rnnoise = ["dep:nnnoiseless", "original"]
+# DeepFilterNet original, sobre o tract: a referencia do filtro do app.
+original = ["deep_filter/tract", "deep_filter/default-model", "dep:ndarray"]
+[dependencies]
+deep_filter = { path = "../../vendor/libDF", default-features = false, features = ["nativo"] }
+ndarray = { version = "0.15", optional = true }
+hound = "3"
+nnnoiseless = { version = "0.5.2", default-features = false, optional = true }
+# Comparacao antiga com RNNoise e limiares padrao (sweep.sh, tab.py): cargo run --release --features rnnoise --bin bench
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+required-features = ["rnnoise"]
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 4
+[workspace]

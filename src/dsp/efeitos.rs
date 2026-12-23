@@ -1,0 +1,331 @@
+//! Efeitos de voz. Entram depois do filtro e antes do volume. Sem efeito, a voz passa intacta, bit a bit.
+//! Nao aloca depois de `new`. Trocas entram e saem em 10 ms.
+use crate::HOP;
+use std::f32::consts::{PI, TAU};
+
+/// (identificador gravado na config e usado em `--efeito`, nome, descricao). O indice 0 e "sem efeito".
+pub const EFFECTS: [(&str, &str, &str); 12] = [
+    ("nenhum", "Normal", "Sua voz, sem efeito"),
+    ("grossa", "Voz grossa", "Mais grave"),
+    ("fina", "Voz fina", "Mais aguda"),
+    ("monstro", "Monstro", "Bem grave e rouca"),
+    ("esquilo", "Esquilo", "Bem aguda"),
+    ("robo", "Robô", "Metálica"),
+    ("alien", "Alienígena", "Trêmula, de outro planeta"),
+    ("radio", "Rádio", "Rádio comunicador"),
+    ("megafone", "Megafone", "Alto e rachado"),
+    ("caverna", "Caverna", "Lugar enorme e vazio"),
+    ("eco", "Eco", "Repete o que você fala"),
+    ("aquario", "Aquário", "Debaixo d’água"),
+];
+pub fn index_of(id: &str) -> u32 { EFFECTS.iter().position(|e| e.0.eq_ignore_ascii_case(id)).unwrap_or(0) as u32 }
+
+#[derive(Clone, Copy, Default)]
+struct Biquad { b: [f32; 3], a: [f32; 2], z: [f32; 2] }
+impl Biquad {
+    /// Passa-baixa (`high` = false) ou passa-alta de 2a ordem.
+    fn new(f: f32, q: f32, high: bool) -> Self {
+        let w = TAU * f / 48_000.;
+        let (c, al) = (w.cos(), w.sin() / (2. * q));
+        let k = if high { 1. + c } else { 1. - c };
+        let a0 = 1. + al;
+        Self { b: [k / 2. / a0, if high { -k } else { k } / a0, k / 2. / a0], a: [-2. * c / a0, (1. - al) / a0], z: [0.; 2] }
+    }
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// Fila circular com leitura entre amostras.
+struct Line { b: Box<[f32]>, w: usize }
+impl Line {
+    fn new(n: usize) -> Self { Self { b: vec![0.; n.next_power_of_two()].into(), w: 0 } }
+    #[inline]
+    fn push(&mut self, x: f32) { let m = self.b.len() - 1; self.b[self.w & m] = x; self.w = self.w.wrapping_add(1); }
+    /// A amostra de `d` amostras atras (d = 1 e a ultima).
+    #[inline]
+    fn at(&self, d: usize) -> f32 { self.b[self.w.wrapping_sub(d) & (self.b.len() - 1)] }
+    /// Hermite de 4 pontos; `d` >= 2.
+    #[inline]
+    fn read(&self, d: f32) -> f32 {
+        let i = d.floor();
+        let (t, i) = (1. - (d - i), i as usize);
+        let (a, b, c, e) = (self.at(i + 2), self.at(i + 1), self.at(i), self.at(i - 1));
+        let (p, q, r) = ((c - a) * 0.5, a - 2.5 * b + 2. * c - 0.5 * e, 0.5 * (e - a) + 1.5 * (b - c));
+        ((r * t + q) * t + p) * t + b
+    }
+    fn clear(&mut self) { self.b.fill(0.); }
+}
+
+/// Muda o tom no tempo: le mais rapido ou mais devagar e, quando o atraso sai da faixa, salta um numero inteiro
+/// de periodos da voz (o ponto mais parecido) com transicao de 5 ms. Atraso medio perto de 20 ms.
+struct Pitch { l: Line, d: f32, old: f32, fade: f32 }
+const NEAR: f32 = 440.;
+const FAR: f32 = 1500.;
+const XF: f32 = 256.;
+impl Pitch {
+    fn new() -> Self { Self { l: Line::new(4096), d: NEAR + 300., old: 0., fade: 0. } }
+    fn clear(&mut self) { self.l.clear(); (self.d, self.fade) = (NEAR + 300., 0.); }
+    /// Melhor salto entre `lo` e `hi` amostras a partir do ponto de leitura, para tras (`sign` = 1) ou para a frente (-1).
+    fn jump(&self, lo: i32, hi: i32, sign: i32) -> f32 {
+        let d = self.d as i32;
+        let score = |lag: i32, step: usize| {
+            let (mut xy, mut yy) = (0f32, 1e-9f32);
+            for k in (-190i32..190).step_by(step) {
+                let (x, y) = (self.l.at((d - k) as usize), self.l.at((d + sign * lag - k) as usize));
+                xy += x * y;
+                yy += y * y;
+            }
+            xy / yy.sqrt()
+        };
+        let mut best = (f32::MIN, lo);
+        for lag in (lo..=hi).step_by(4) { let s = score(lag, 4); if s > best.0 { best = (s, lag) } }
+        let near = best.1;
+        best.0 = f32::MIN;
+        for lag in (near - 3).max(lo)..=(near + 3).min(hi) { let s = score(lag, 2); if s > best.0 { best = (s, lag) } }
+        (sign * best.1) as f32
+    }
+    #[inline]
+    fn run(&mut self, x: f32, ratio: f32) -> f32 {
+        self.l.push(x);
+        self.d += 1. - ratio;
+        self.old += 1. - ratio;
+        if self.fade <= 0. {
+            let j = if self.d < NEAR { self.jump(130, 960, 1) } else if self.d > FAR { self.jump(130, (self.d - NEAR) as i32 - 8, -1) } else { 0. };
+            if j != 0. { (self.old, self.fade) = (self.d, 1.); self.d += j; }
+        }
+        let y = self.l.read(self.d.max(2.));
+        if self.fade > 0. {
+            let o = self.l.read(self.old.max(2.));
+            self.fade -= 1. / XF;
+            let k = self.fade.max(0.);
+            return y + (o - y) * k;
+        }
+        y
+    }
+}
+
+const COMB: [usize; 6] = [1695, 1760, 1623, 1548, 1847, 1989];
+const ALLP: [usize; 3] = [605, 480, 371];
+/// Eco de sala simples: pentes em paralelo com amortecimento, depois difusores.
+struct Room { c: [Line; 6], damp: [f32; 6], a: [Line; 3] }
+impl Room {
+    fn new() -> Self { Self { c: std::array::from_fn(|_| Line::new(2048)), damp: [0.; 6], a: std::array::from_fn(|_| Line::new(1024)) } }
+    fn clear(&mut self) { self.c.iter_mut().chain(&mut self.a).for_each(Line::clear); self.damp = [0.; 6]; }
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let mut y = 0.;
+        for i in 0..6 {
+            let v = self.c[i].at(COMB[i]);
+            self.damp[i] += (v - self.damp[i]) * 0.65;
+            self.c[i].push(x + self.damp[i] * 0.86);
+            y += v;
+        }
+        y /= 6.;
+        for i in 0..3 {
+            let v = self.a[i].at(ALLP[i]);
+            let n = y + v * 0.5;
+            self.a[i].push(n);
+            y = v - n * 0.5;
+        }
+        y
+    }
+}
+
+pub struct Effects { cur: u32, mix: f32, amount: f32, pitch: Pitch, line: Line, room: Room, q: [Biquad; 3], ph: [f32; 2], env: f32, noise: u32, lp: f32 }
+impl Default for Effects { fn default() -> Self { Self::new() } }
+impl Effects {
+    pub fn new() -> Self {
+        Self { cur: 0, mix: 0., amount: 0.5, pitch: Pitch::new(), line: Line::new(32_768), room: Room::new(), q: [Biquad::default(); 3], ph: [0.; 2], env: 0., noise: 1, lp: 0. }
+    }
+    fn enter(&mut self, kind: u32, amount: f32) {
+        // So limpa o que o efeito usa: zerar tudo tocaria memoria a toa.
+        match kind { 1..=4 | 6 => self.pitch.clear(), _ => {} }
+        match kind { 5 | 8 | 10 | 11 => self.line.clear(), 9 => self.room.clear(), _ => {} }
+        (self.cur, self.mix, self.amount, self.ph, self.env, self.lp) = (kind, 0., amount, [0.; 2], 0., 0.);
+        self.q = match kind {
+            2 | 4 => [Biquad::new(12_500., 0.7, false); 3], // o que passaria de 24 kHz voltaria como chiado
+            3 => [Biquad::new(3_800., 0.7, false), Biquad::new(60., 0.7, true), Biquad::default()],
+            7 => [Biquad::new(450., 0.8, true), Biquad::new(450., 0.6, true), Biquad::new(2_900., 0.9, false)],
+            8 => [Biquad::new(550., 1.1, true), Biquad::new(3_600., 1.3, false), Biquad::new(4_500., 0.7, false)],
+            11 => [Biquad::new(650., 1.4, false), Biquad::new(900., 0.7, false), Biquad::default()],
+            _ => [Biquad::default(); 3],
+        };
+    }
+    /// `kind` = indice em `EFFECTS`; `amount` 0..1 = forca.
+    pub fn process(&mut self, f: &mut [f32; HOP], kind: u32, amount: f32) {
+        let kind = if (kind as usize) < EFFECTS.len() { kind } else { 0 };
+        if self.cur == 0 && kind == 0 { return; }
+        let amount = if amount.is_finite() { amount.clamp(0., 1.) } else { 0.5 };
+        if self.cur == 0 { self.enter(kind, amount); }
+        let up = self.cur == kind;
+        for v in f.iter_mut() {
+            self.amount += (amount - self.amount) * (1. / 960.);
+            self.mix = if up { (self.mix + 1. / HOP as f32).min(1.) } else { (self.mix - 1. / HOP as f32).max(0.) };
+            let x = if v.is_finite() { v.clamp(-4., 4.) } else { 0. };
+            let y = self.run(x);
+            *v = x + (y - x) * self.mix;
+        }
+        if !up && self.mix <= 1e-4 { if kind == 0 { self.cur = 0; } else { self.enter(kind, amount); } }
+    }
+    #[inline]
+    fn turn(&mut self, i: usize, hz: f32) -> f32 { self.ph[i] += hz / 48_000.; if self.ph[i] >= 1. { self.ph[i] -= 1.; } self.ph[i] }
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let a = self.amount;
+        let ratio = |st: f32| (st / 12. * std::f32::consts::LN_2).exp();
+        match self.cur {
+            1 => self.pitch.run(x, ratio(-1.5 - 4.5 * a)),
+            2 => { let x = self.q[0].run(x); self.pitch.run(x, ratio(1.5 + 4.5 * a)) }
+            3 => {
+                let y = self.pitch.run(x, ratio(-5. - 6. * a));
+                let y = self.q[1].run((y * (1.5 + 3. * a)).tanh() * (0.5 - 0.22 * a));
+                self.q[0].run(y)
+            }
+            4 => { let x = self.q[0].run(x); self.pitch.run(x, ratio(6. + 6. * a)) }
+            5 => {
+                // Ressonancia fixa em 110 Hz por cima da voz modulada: perde a entonacao, fica a "maquina".
+                let c = (self.turn(0, 55.) * TAU).sin();
+                let r = (x * (0.35 + 0.9 * c.abs()) + self.line.at(436) * (0.55 + 0.25 * a)).clamp(-4., 4.);
+                self.line.push(r);
+                x + (r * 0.62 - x) * (0.45 + 0.55 * a)
+            }
+            6 => {
+                let y = self.pitch.run(x, ratio(3. + 2. * a));
+                let w = (self.turn(1, 5.5) * TAU).sin();
+                let c = (self.turn(0, 75. + 25. * w) * TAU).sin();
+                y * (1. - 0.6 * a) + y * c * (0.7 + 0.7 * a)
+            }
+            7 => {
+                let y = self.q[0].run(x);
+                let y = self.q[1].run(y);
+                let y = (y * (3. + 9. * a)).tanh() * (0.42 - 0.17 * a);
+                // Chiado so enquanto ha fala, como num radio de verdade.
+                self.env += (y.abs() - self.env) * if y.abs() > self.env { 0.01 } else { 0.0003 };
+                self.noise = self.noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = (self.noise >> 9) as f32 / 4_194_304. - 1.;
+                self.q[2].run(y + n * self.env * 0.12 * a)
+            }
+            8 => {
+                let y = self.q[0].run(x);
+                let y = ((y * (5. + 14. * a) + 0.15).tanh() - 0.149) * (0.21 - 0.08 * a);
+                let y = self.q[1].run(y);
+                let e = self.line.at(4_100) * 0.32;
+                self.line.push(y + e * 0.5);
+                self.q[2].run(y + e)
+            }
+            9 => { let r = self.room.run(x); (x * (1. - 0.45 * a) + r * (0.35 + 0.7 * a)) * 0.85 }
+            10 => {
+                let e = self.line.at(13_500);
+                self.lp += (e - self.lp) * 0.45; // cada repeticao mais abafada
+                self.line.push(x + self.lp * (0.25 + 0.35 * a));
+                x + self.lp * (0.35 + 0.45 * a)
+            }
+            _ => {
+                self.line.push(x);
+                let w = (self.turn(0, 2.7) * TAU).sin() + 0.5 * (self.turn(1, 1.1) * TAU).sin();
+                let y = self.line.read(330. + 170. * w * (0.4 + 0.6 * a));
+                let y = self.q[0].run(y);
+                let y = y + (self.q[1].run(y) - y) * a;
+                y * (0.95 + 0.1 * (w * PI).sin())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn voz(n: usize, hz: f32) -> Vec<f32> {
+        let mut ph = 0f32;
+        (0..n).map(|i| {
+            let t = i as f32 / 48_000.;
+            ph += hz * (1. + 0.03 * (t * 30.).sin()) / 48_000.;
+            ph -= ph.floor();
+            let env = (t * 3.5 * PI).sin().max(0.).sqrt();
+            (1..24).map(|k| (ph * k as f32 * TAU).sin() / (1. + (k as f32 - 4.).abs())).sum::<f32>() * env * 0.09
+        }).collect()
+    }
+    fn go(x: &[f32], mut f: impl FnMut(usize, &mut [f32; HOP])) -> Vec<f32> {
+        x.chunks_exact(HOP).enumerate().flat_map(|(k, c)| { let mut b: [f32; HOP] = c.try_into().unwrap(); f(k, &mut b); b }).collect()
+    }
+    fn db(x: &[f32]) -> f32 { 10. * (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).max(1e-12).log10() }
+    /// Frequencia fundamental por autocorrelacao num trecho sonoro.
+    fn tom(x: &[f32]) -> f32 {
+        let c = |l: usize| { let (a, b) = (&x[..4800], &x[l..l + 4800]); a.iter().zip(b).map(|(p, q)| p * q).sum::<f32>() / (b.iter().map(|q| q * q).sum::<f32>()).sqrt() };
+        let all: Vec<f32> = (70..1000).map(c).collect();
+        let top = all.iter().fold(0f32, |m, v| m.max(*v));
+        48_000. / (70 + (1..all.len() - 1).find(|&i| all[i] > top * 0.93 && all[i] >= all[i - 1] && all[i] >= all[i + 1]).unwrap()) as f32
+    }
+    #[test]
+    fn sem_efeito_e_identico_e_trocas_sem_estalo() {
+        let x = voz(HOP * 900, 130.);
+        let mut e = Effects::new();
+        assert_eq!(go(&x, |_, f| e.process(f, 0, 1.)), x);
+        assert_eq!(go(&x, |_, f| e.process(f, 99, f32::NAN)), x, "indice de outra versao");
+        // passa por todos, volta ao normal: de novo bit a bit, e nenhum salto maior que o da propria voz aguda
+        let y = go(&x, |k, f| e.process(f, if k < 720 { (k / 60) as u32 } else { 0 }, 0.7));
+        assert_eq!(y[723 * HOP..], x[723 * HOP..]);
+        assert!(y.iter().all(|v| v.is_finite() && v.abs() < 2.));
+    }
+    #[test]
+    fn tom_certo() {
+        for hz in [110., 210.] {
+            let x: Vec<f32> = voz(HOP * 200, hz).iter().map(|v| *v).collect();
+            for (kind, st) in [(1u32, -3.75f32), (2, 3.75), (4, 9.)] {
+                let mut e = Effects::new();
+                let y = go(&x, |_, f| e.process(f, kind, 0.5));
+                // meio de uma silaba: seno de 3,5*pi*t no topo em t = 0,7143
+                let at = (0.7143 * 48_000.) as usize - 2400;
+                let r = 12. * (tom(&y[at + 700..]) / tom(&x[at..])).log2();
+                println!("{hz} Hz, {}: {r:+.2} semitons (pedido {st:+.2})", EFFECTS[kind as usize].1);
+                assert!((r - st).abs() < 0.8);
+            }
+        }
+    }
+    #[test]
+    fn nivel_silencio_e_custo() {
+        let mut x = voz(HOP * 400, 140.);
+        x.extend(vec![0.; HOP * 500]);
+        let mut ruim = vec![];
+        for kind in 1..EFFECTS.len() as u32 {
+            for a in [0., 0.5, 1.] {
+                let mut e = Effects::new();
+                let t = std::time::Instant::now();
+                let mut y = vec![];
+                let n = crate::dsp::mix::aloc::conta(|| { for c in x.chunks_exact(HOP).take(50) { let mut b: [f32; HOP] = c.try_into().unwrap(); e.process(&mut b, kind, a); std::hint::black_box(&b); } });
+                assert_eq!(n, 0, "alocou");
+                let us = t.elapsed().as_secs_f32() * 1e6 / 50.;
+                y.extend(go(&x, |_, f| e.process(f, kind, a)));
+                let d = db(&y[HOP * 20..HOP * 400]) - db(&x[HOP * 20..HOP * 400]);
+                let pk = y.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let rest = db(&y[HOP * 860..]);
+                println!("{:14} forca {a}: nivel {d:+.1} dB, pico {pk:.2}, 4,6 s depois {rest:.0} dBFS, {us:.0} us/quadro", EFFECTS[kind as usize].1);
+                if d.abs() > 4. { ruim.push(EFFECTS[kind as usize].1); }
+                assert!(pk < 2. && rest < -60.);
+                #[cfg(not(debug_assertions))]
+                assert!(us < 2_000.);
+            }
+        }
+        assert!(ruim.is_empty(), "mudam demais o volume: {ruim:?}");
+    }
+    /// Ouvir de verdade: NITIDO_WAV=fala.wav NITIDO_SAIDA=<pasta> grava um arquivo por efeito.
+    #[test]
+    #[ignore = "precisa de arquivo .wav"]
+    fn grava_efeitos() {
+        let x: Vec<f32> = hound::WavReader::open(std::env::var("NITIDO_WAV").unwrap()).unwrap().samples::<i16>().map(|s| s.unwrap() as f32 / 65_536.).collect();
+        for (k, n) in EFFECTS.iter().enumerate().skip(1) {
+            let mut e = Effects::new();
+            let y = go(&x, |_, f| e.process(f, k as u32, 0.6));
+            let s = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(std::path::Path::new(&std::env::var("NITIDO_SAIDA").unwrap()).join(format!("{}.wav", n.0)), s).unwrap();
+            for v in &y { w.write_sample((v.clamp(-1., 1.) * 32_767.) as i16).unwrap() }
+            w.finalize().unwrap();
+            println!("{:14} {:+.1} dB", n.1, db(&y) - db(&x));
+        }
+    }
+}

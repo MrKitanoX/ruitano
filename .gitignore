@@ -1,0 +1,11 @@
+target
+*.wav
+*.pdb
+/wdk
+/teste
+/vbcable
+/driver/saida
+/padroes-de-som-antes-do-vbcable.txt
+# notas internas de trabalho
+/CLAUDE.md
+/.claude

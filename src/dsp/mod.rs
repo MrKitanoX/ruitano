@@ -1,0 +1,6 @@
+//! Processamento puro (sem Windows): testavel no Linux.
+pub mod aec;
+pub mod denoise;
+pub mod efeitos;
+pub mod mix;
+pub mod ring;

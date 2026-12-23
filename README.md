@@ -1,0 +1,42 @@
+# RUITANO
+
+Filtro de ruído de microfone para o Windows 11, para usar em qualquer aplicativo de chamada: Discord, WhatsApp, Meet e outros. A voz é tratada no seu computador, com pouco uso de processador e sem usar a placa de vídeo.
+
+![Abas Voz, Efeitos e Transmitir](assets/telas/abas.png)
+
+## O que faz
+- **Filtro de ruído** com intensidade de 0 a 100, cancelamento de eco e volume da voz.
+- **Efeitos de voz**: 11 efeitos, com força ajustável e uma tecla para cada um.
+- **Transmitir**: o som de um aplicativo e os seus próprios sons (MP3, WAV, M4A, OGG, FLAC, WMA e vídeos), com nome, foto, trecho e tecla.
+- **Atalhos** que valem dentro de jogos e funcionam com o Stream Deck.
+- **Atualização** por um botão, dentro do próprio programa.
+
+## Instalar
+1. Baixe o `Ruitano-Setup.exe` na [página de versões](https://github.com/MrKitanoX/ruitano/releases/latest). O `Ruitano.exe` é a versão que abre sem instalar.
+2. O programa ainda não tem assinatura digital, então o Windows pode mostrar um aviso ao abrir. Baixe só desta página.
+3. Instale o [VB-CABLE](https://vb-audio.com/Cable/), o microfone virtual que leva a voz para a chamada. O RUITANO avisa quando ele falta.
+4. No aplicativo de chamada, escolha o microfone que o RUITANO mostra na aba Voz.
+
+## Comandos
+| Comando | O que faz |
+|---|---|
+| `Ruitano.exe --tocar 3` | Toca o som de número ou nome indicado |
+| `Ruitano.exe --parar` | Para todos os sons |
+| `Ruitano.exe --mudo` | Silencia ou devolve a sua voz |
+| `Ruitano.exe --efeito robo` | Liga um efeito. Sem nome, liga ou desliga o último |
+| `Ruitano.exe --filtro` | Liga ou desliga o filtro |
+
+## Compilar
+Precisa do [Rust](https://rustup.rs) e do "Desenvolvimento para desktop com C++" do Visual Studio.
+
+```powershell
+cargo build --release
+cd installer; cargo build --release
+```
+
+A pasta `driver` tem um microfone virtual próprio, ainda experimental: nunca foi carregado no Windows e não vai no instalador.
+
+## Créditos
+Criado por **MrKitanoX**. Programado com o Claude, da Anthropic.
+
+O filtro usa o [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet), de Hendrik Schröter. O cancelamento de eco usa o porte do WebRTC AEC3 do projeto Sonora. O VB-CABLE é da VB-Audio e é instalado à parte. A lista completa, com as licenças, está em [assets/licencas.txt](assets/licencas.txt).

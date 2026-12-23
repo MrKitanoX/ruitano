@@ -1,0 +1,660 @@
+//! Bandeja, instância única, iniciar com o Windows e abertura da janela.
+//!
+//! O processo do motor tem uma janela oculta (classe `NitidoBandeja`) com o ícone da bandeja.
+//! `WM_CLOSE` nela encerra o motor com tudo limpo: é assim que um instalador deve fechá-lo.
+use super::apps::{image_path, OwnedHandle};
+use crate::config::Config;
+use super::sounds::Cmd as Sound;
+use crate::dsp::efeitos;
+use crate::sons::{Act, Board, ACTS};
+use crate::shared::{self, object_name, Shared, Status};
+use std::cell::{Cell, RefCell};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
+use windows::core::{w, BOOL, HSTRING, PCSTR, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const UI_TITLE: &str = "RUITANO";
+pub(super) const MUTEX: &str = "NitidoMotor";
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_OPEN_UI: u32 = WM_APP + 2;
+/// Pedidos da janela, dos atalhos e da linha de comando: `wparam` = `Ask`, `lparam` = número do som ou do efeito.
+const WM_ASK: u32 = WM_APP + 3;
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(usize)]
+pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, /** tecla de um efeito: liga, ou desliga se já é ele */ EffectKey }
+const HOTKEY: i32 = 0x100;
+const TIMER: usize = 1;
+const CMD_OPEN: usize = 1;
+const CMD_FILTER: usize = 2;
+const CMD_AUTOSTART: usize = 3;
+const CMD_QUIT: usize = 4;
+const CMD_MUTE: usize = 5;
+const CMD_STOP: usize = 6;
+
+// ---------------------------------------------------------------- instância única
+
+fn class_name() -> HSTRING { HSTRING::from(object_name("NitidoBandeja").replace('\\', ".")) }
+
+/// Mutex do motor. `None` = já existe outro motor vivo. Se o outro morreu, o Windows solta o mutex.
+fn acquire_instance(s: &Shared) -> Option<OwnedHandle> {
+    unsafe {
+        let h = match CreateMutexW(shared::security(), false, &HSTRING::from(object_name(MUTEX))) {
+            Ok(h) => OwnedHandle(h),
+            Err(_) => return None, // existe, mas de outro nível de privilégio
+        };
+        // O outro está saindo (Sair e abrir de novo em seguida): espera ele terminar.
+        let ms = if s.quit.load(Relaxed) != 0 { 8000 } else { 0 };
+        let r = WaitForSingleObject(h.0, ms);
+        (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED).then_some(h)
+    }
+}
+
+/// Entrega um pedido ao motor. Não espera a resposta. `false` = o motor não está aberto.
+pub fn send(a: Ask, n: u32) -> bool {
+    unsafe { FindWindowW(&class_name(), None).is_ok_and(|h| PostMessageW(Some(h), WM_ASK, WPARAM(a as usize), LPARAM(n as isize)).is_ok()) }
+}
+/// Pula para `secs` no som que está tocando. O número do som vai embaixo e os milissegundos em cima.
+pub fn seek(id: u32, secs: f32) -> bool {
+    let n = ((secs.clamp(0., 2e6) * 1000.) as i64) << 32 | id as i64;
+    unsafe { FindWindowW(&class_name(), None).is_ok_and(|h| PostMessageW(Some(h), WM_ASK, WPARAM(Ask::Seek as usize), LPARAM(n as isize)).is_ok()) }
+}
+/// `Ruitano.exe --tocar 3`, para o Stream Deck e outros programas. Devolve `false` se não era um comando destes.
+pub fn from_args(args: &[String]) -> bool {
+    let Some(v) = parse(args, Board::load) else { return false };
+    for (a, n) in v { send(a, n); }
+    true
+}
+/// `None` = nenhum comando destes; lista vazia = era um comando, mas de um som que não existe.
+fn parse(args: &[String], board: impl Fn() -> Board) -> Option<Vec<(Ask, u32)>> {
+    let next = |i: usize| args.get(i + 1).filter(|a| !a.starts_with("--")).map(String::as_str);
+    let (mut any, mut v) = (false, Vec::new());
+    for (i, a) in args.iter().enumerate() {
+        let (ask, n) = match a.as_str() {
+            "--tocar" => match next(i).and_then(|s| board().find(s).map(|p| p.id)) { Some(id) => (Ask::Play, id), None => { any = true; continue } },
+            "--parar" => (Ask::StopAll, 0),
+            "--mudo" => (Ask::Mute, 0),
+            "--filtro" => (Ask::Filter, 0),
+            "--efeito" => match next(i) { Some(e) => (Ask::Effect, efeitos::index_of(e)), None => (Ask::ToggleEffect, 0) },
+            _ => continue,
+        };
+        any = true;
+        v.push((ask, n));
+    }
+    any.then_some(v)
+}
+
+/// O efeito depois de um pedido. Desligar guarda qual era, para ligar de novo.
+fn pick_effect(c: &mut Config, a: Ask, n: u32) {
+    let same = c.effect_on && efeitos::index_of(&c.effect) == n;
+    if a == Ask::ToggleEffect { c.effect_on = !c.effect_on && efeitos::index_of(&c.effect) != 0; }
+    else if n == 0 || (a == Ask::EffectKey && same) { c.effect_on = false; }
+    else if let Some(e) = efeitos::EFFECTS.get(n as usize) { c.effect = e.0.into(); c.effect_on = true; }
+}
+
+fn engine_running() -> bool {
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(object_name(MUTEX))) {
+            Ok(h) => { drop(OwnedHandle(h)); true }
+            Err(e) => e.code() == E_ACCESSDENIED,
+        }
+    }
+}
+
+fn spawn_self(arg: &str) -> std::io::Result<Child> {
+    let exe = std::env::current_exe()?;
+    let mut c = Command::new(&exe);
+    if let Some(d) = exe.parent() { c.current_dir(d); }
+    c.arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
+/// Inicia o motor em segundo plano se não houver um. Barata: a janela pode chamar ao abrir e sempre
+/// que `engine_beat` parar. Não chamar depois de `Shared::quit` = 1 (o usuário pediu para sair).
+pub fn ensure_engine() {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    // Uma vez só: cada `open` cria um mapeamento que vive até o fim do processo.
+    static SHARED: std::sync::OnceLock<&'static Shared> = std::sync::OnceLock::new();
+    if engine_running() && SHARED.get_or_init(shared::open).quit.load(Relaxed) == 0 { return; }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) { return; }
+    *last = Some(Instant::now());
+    let _ = spawn_self("--hidden");
+}
+
+/// Abre no navegador padrão. Só https, para nunca executar outra coisa por engano.
+pub fn open_url(u: &str) {
+    let ok = u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) && u.len() > 8
+        && !u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"');
+    if ok { unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(u), None, None, SW_SHOWNORMAL); } }
+}
+
+// ---------------------------------------------------------------- iniciar com o Windows
+
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+
+fn run_value() -> HSTRING {
+    match std::env::var("NITIDO_INSTANCE") { Ok(v) if !v.is_empty() => format!("Ruitano-{v}").into(), _ => "Ruitano".into() }
+}
+fn run_command() -> Option<String> { Some(format!("\"{}\" --hidden", std::env::current_exe().ok()?.display())) }
+
+fn write_run() {
+    let Some(cmd) = run_command() else { return };
+    let v: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
+    unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, &run_value(), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2); }
+}
+
+fn read_run() -> Option<String> {
+    let mut buf = [0u16; 1200];
+    let mut n = size_of_val(&buf) as u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, &run_value(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut n)).ok().ok()?; }
+    Some(String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+}
+
+/// Liga ou desliga o início com o Windows (só para este usuário). Chamar só por ação do usuário:
+/// ligar também desfaz um bloqueio feito no Gerenciador de Tarefas.
+pub fn set_autostart(on: bool) {
+    unsafe {
+        if on { write_run(); } else { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, &run_value()); }
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, &run_value());
+    }
+}
+
+/// Estado real no Windows, incluindo o bloqueio pelo Gerenciador de Tarefas.
+pub fn autostart_enabled() -> bool {
+    let mut b = [0u8; 12];
+    let mut n = b.len() as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, APPROVED, &run_value(), RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as _), Some(&mut n)) };
+    let blocked = r.is_ok() && b[0] & 1 == 1;
+    !blocked && read_run().is_some()
+}
+
+/// Se o programa mudou de pasta, conserta o caminho. Não mexe se o caminho gravado ainda existe.
+fn repair_autostart() {
+    if let Some(old) = read_run() {
+        let path = old.trim_start_matches('"').split('"').next().unwrap_or("");
+        if !std::path::Path::new(path).exists() { write_run(); }
+    }
+}
+
+// ---------------------------------------------------------------- janela
+
+/// PID da janela aberta, se o processo ainda existir e for mesmo o RUITANO (PIDs são reciclados).
+fn live_ui(s: &Shared) -> Option<u32> {
+    let raw = s.ui_alive.load(Acquire);
+    let pid = raw.checked_sub(1)?;
+    let me = std::env::current_exe().ok()?;
+    let same = image_path(pid).is_some_and(|p| std::path::Path::new(&p).file_name().map(|n| n.to_ascii_lowercase()) == me.file_name().map(|n| n.to_ascii_lowercase()));
+    let alive = same && unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok().map(OwnedHandle).is_some_and(|h| WaitForSingleObject(h.0, 0) == WAIT_TIMEOUT)
+    };
+    if alive { return Some(pid); }
+    // Morreu sem avisar: zera para o motor parar de calcular os medidores.
+    let _ = s.ui_alive.compare_exchange(raw, 0, AcqRel, Relaxed);
+    None
+}
+
+fn find_ui_window(pid: u32) -> Option<HWND> {
+    struct Find { pid: u32, hwnd: Option<HWND> }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let f = &mut *(l.0 as *mut Find);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == f.pid {
+            let mut t = [0u16; 64];
+            let n = (GetWindowTextW(h, &mut t).max(0) as usize).min(t.len());
+            if String::from_utf16_lossy(&t[..n]) == UI_TITLE { f.hwnd = Some(h); return false.into(); }
+        }
+        true.into()
+    }
+    let mut f = Find { pid, hwnd: None };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut _ as isize)); }
+    f.hwnd
+}
+
+fn focus(h: HWND) {
+    unsafe {
+        let _ = ShowWindowAsync(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+// ---------------------------------------------------------------- bandeja
+
+struct Tray {
+    s: &'static Shared,
+    hwnd: Cell<HWND>,
+    icon: RefCell<Icon>,
+    added: Cell<bool>,
+    tip: Cell<&'static str>,
+    child: RefCell<Option<Child>>,
+    fast: Cell<Option<bool>>,
+    taskbar_created: u32,
+    menu_open: Cell<bool>,
+    engine: RefCell<Option<super::engine::Engine>>,
+    board: RefCell<Board>,
+    /// o que cada atalho registrado faz
+    keys: RefCell<Vec<(Ask, u32)>>,
+}
+
+fn tip_text(s: &Shared) -> &'static str {
+    match Status::from_u32(s.status.load(Relaxed)) {
+        Status::NoCable => "RUITANO: microfone virtual não encontrado",
+        Status::NoMic => "RUITANO: nenhum microfone encontrado",
+        Status::MicBlocked => "RUITANO: microfone bloqueado pelo Windows",
+        Status::Error => "RUITANO: erro no áudio, tentando de novo",
+        _ if s.muted.load(Relaxed) != 0 => "RUITANO: microfone mudo",
+        _ if s.enabled.load(Relaxed) == 0 => "RUITANO: filtro desligado",
+        Status::Bypass => "RUITANO: filtro desligado",
+        Status::Starting => "RUITANO: iniciando…",
+        Status::Running => "RUITANO: filtro ligado",
+    }
+}
+
+impl Tray {
+    fn new(s: &'static Shared) -> Self {
+        Self {
+            s, hwnd: Default::default(), icon: RefCell::new(Icon::load()), added: Cell::new(false), tip: Cell::new(""), child: RefCell::new(None),
+            fast: Cell::new(None), taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }, menu_open: Cell::new(false),
+            engine: RefCell::new(None), board: RefCell::new(Board::load()), keys: Default::default(),
+        }
+    }
+    fn data(&self) -> NOTIFYICONDATAW {
+        let mut d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd.get(), uID: 1, ..Default::default() };
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = self.icon.borrow().h;
+        for (o, c) in d.szTip[..127].iter_mut().zip(self.tip.get().encode_utf16()) { *o = c; }
+        d
+    }
+    /// No logon o Explorer pode não estar pronto: o timer tenta de novo.
+    fn add_icon(&self) {
+        unsafe {
+            self.tip.set(tip_text(self.s));
+            let mut d = self.data();
+            let ok = Shell_NotifyIconW(NIM_ADD, &d).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &d).as_bool();
+            if ok { d.Anonymous.uVersion = NOTIFYICON_VERSION_4; let _ = Shell_NotifyIconW(NIM_SETVERSION, &d); }
+            self.added.set(ok);
+        }
+    }
+    fn remove_icon(&self) {
+        if self.added.replace(false) { unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &self.data()); } }
+    }
+    fn update_tip(&self) {
+        let t = tip_text(self.s);
+        if self.added.get() && t != self.tip.get() {
+            self.tip.set(t);
+            // Falhou = o Explorer perdeu o ícone; o próximo ciclo recria.
+            if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data()) }.as_bool() { self.added.set(false); }
+        }
+    }
+    fn tick(&self) {
+        if self.s.quit.load(Relaxed) != 0 { return self.quit(); }
+        let mut c = self.child.borrow_mut();
+        if c.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) { *c = None; }
+        let open = live_ui(self.s).is_some() || c.is_some();
+        drop(c);
+        if !self.added.get() { self.add_icon(); }
+        self.update_tip();
+        // Com a janela aberta ela pode pedir para sair; fechada, acorda uma vez a cada 2 s.
+        if self.fast.replace(Some(open)) != Some(open) {
+            unsafe { SetCoalescableTimer(Some(self.hwnd.get()), TIMER, if open { 500 } else { 2000 }, None, if open { 100 } else { 1000 }); }
+        }
+    }
+    /// Outro usuário assumiu a tela (troca rápida de usuário, área de trabalho remota): solta o microfone.
+    /// Dois RUITANOs mandariam a mesma voz duas vezes, fora de compasso, para o mesmo microfone virtual.
+    fn session(&self, event: usize) {
+        match event {
+            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => drop(self.engine.take()),
+            WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT if self.engine.borrow().is_none() && self.s.quit.load(Relaxed) == 0 => {
+                *self.engine.borrow_mut() = Some(super::engine::Engine::start(self.s));
+            }
+            _ => {}
+        }
+    }
+    fn open_ui(&self) {
+        let child = self.child.borrow_mut().as_mut().and_then(|c| matches!(c.try_wait(), Ok(None)).then(|| c.id()));
+        // Aberta (ou abrindo, sem janela ainda): só traz para a frente.
+        if let Some(pid) = live_ui(self.s).or(child) {
+            if let Some(h) = find_ui_window(pid) { focus(h); }
+            return;
+        }
+        if let Ok(c) = spawn_self("--ui") {
+            unsafe { let _ = AllowSetForegroundWindow(c.id()); }
+            *self.child.borrow_mut() = Some(c);
+        }
+        self.tick();
+    }
+    fn show_menu(&self, x: i32, y: i32) {
+        if self.menu_open.replace(true) { return; }
+        unsafe {
+            if let Ok(m) = CreatePopupMenu() {
+                let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(m, MF_STRING, CMD_OPEN, w!("Abrir o RUITANO"));
+                let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(m, MF_STRING | check(self.s.enabled.load(Relaxed) != 0), CMD_FILTER, w!("Filtro de ruído"));
+                let _ = AppendMenuW(m, MF_STRING | check(self.s.muted.load(Relaxed) != 0), CMD_MUTE, w!("Microfone mudo"));
+                if self.s.playing.iter().any(|p| p.load(Relaxed) != 0) { let _ = AppendMenuW(m, MF_STRING, CMD_STOP, w!("Parar os sons")); }
+                let _ = AppendMenuW(m, MF_STRING | check(autostart_enabled()), CMD_AUTOSTART, w!("Iniciar com o Windows"));
+                let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(m, MF_STRING, CMD_QUIT, w!("Sair"));
+                let _ = SetMenuDefaultItem(m, CMD_OPEN as u32, 0);
+                let h = self.hwnd.get();
+                // Sem isto o menu não fecha ao clicar fora.
+                let _ = SetForegroundWindow(h);
+                let _ = TrackPopupMenuEx(m, (TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0 | if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 { TPM_RIGHTALIGN.0 } else { 0 }, x, y, h, None);
+                let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = DestroyMenu(m);
+            }
+        }
+        self.menu_open.set(false);
+    }
+    /// Teclas globais: valem com qualquer programa ou jogo na frente. As que outro programa já tomou ficam de fora.
+    fn bind(&self) {
+        let (b, mut keys, h) = (self.board.borrow(), self.keys.borrow_mut(), Some(self.hwnd.get()));
+        unsafe {
+            for i in 0..keys.len() { let _ = UnregisterHotKey(h, HOTKEY + i as i32); }
+            keys.clear();
+            let acts = b.keys.iter().zip(ACTS).map(|(k, a)| (*k, match a.0 { Act::Mute => Ask::Mute, Act::Stop => Ask::StopAll, Act::Effect => Ask::ToggleEffect, Act::Filter => Ask::Filter }, 0));
+            for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
+                if RegisterHotKey(h, HOTKEY + keys.len() as i32, HOT_KEY_MODIFIERS(k >> 16) | MOD_NOREPEAT, k & 0xFFFF).is_ok() { keys.push((ask, n)); }
+            }
+        }
+    }
+    fn sound(&self, c: Sound) { if let Some(e) = &*self.engine.borrow() { e.sound(c) } }
+    fn ask(&self, a: usize, n: u32) {
+        const A: [Ask; 10] = [Ask::Play, Ask::Preview, Ask::StopOne, Ask::StopAll, Ask::Mute, Ask::Filter, Ask::Effect, Ask::ToggleEffect, Ask::Reload, Ask::EffectKey];
+        let Some(a) = A.into_iter().find(|x| *x as usize == a) else { return };
+        match a {
+            Ask::Play | Ask::Preview => { let p = self.board.borrow().pad(n).cloned(); if let Some(pad) = p { self.sound(Sound::Play { pad, call: a == Ask::Play }) } }
+            Ask::StopOne => self.sound(Sound::Stop(Some(n))),
+            Ask::StopAll => self.sound(Sound::Stop(None)),
+            Ask::Mute => {
+                let mute = self.s.muted.load(Relaxed) == 0;
+                self.s.muted.store(mute as u32, Relaxed);
+                self.sound(Sound::Beep(!mute));
+                self.update_tip();
+            }
+            Ask::Filter => self.command(CMD_FILTER),
+            Ask::Effect | Ask::ToggleEffect | Ask::EffectKey => self.save(|c| {
+                pick_effect(c, a, n);
+                self.s.effect.store(if c.effect_on { efeitos::index_of(&c.effect) } else { 0 }, Relaxed);
+            }),
+            Ask::Seek => {} // tem dois números: atendido na mensagem
+            Ask::Reload => { *self.board.borrow_mut() = Board::load(); self.bind() }
+        }
+    }
+    fn save(&self, f: impl FnOnce(&mut Config)) {
+        let mut c = Config::load();
+        f(&mut c);
+        if c.save().is_ok() { self.s.config_gen.fetch_add(1, AcqRel); }
+    }
+    fn command(&self, id: usize) {
+        match id {
+            CMD_OPEN => self.open_ui(),
+            CMD_FILTER => {
+                let on = self.s.enabled.load(Relaxed) == 0;
+                self.s.enabled.store(on as u32, Relaxed);
+                self.save(|c| c.enabled = on);
+                self.update_tip();
+            }
+            CMD_AUTOSTART => {
+                set_autostart(!autostart_enabled());
+                self.save(|c| c.autostart = autostart_enabled());
+            }
+            CMD_MUTE => self.ask(Ask::Mute as usize, 0),
+            CMD_STOP => self.ask(Ask::StopAll as usize, 0),
+            CMD_QUIT => self.quit(),
+            _ => {}
+        }
+    }
+    /// Encerra tudo: a janela vê `quit` (e recebe WM_CLOSE) e o motor sai do laço de mensagens.
+    fn quit(&self) {
+        self.s.quit.store(1, Release);
+        unsafe {
+            if let Some(h) = live_ui(self.s).and_then(find_ui_window) { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            let _ = DestroyWindow(self.hwnd.get());
+        }
+    }
+}
+
+/// Ícone do programa (recurso 1) no tamanho da bandeja; sem ele, o genérico do Windows.
+/// Não usar `LoadIconMetric`: só existe na comctl32 v6 e, sem manifesto, o .exe nem abriria.
+struct Icon { h: HICON, own: bool }
+impl Icon {
+    fn load() -> Self {
+        unsafe {
+            let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+            let m = GetModuleHandleW(None).unwrap_or_default();
+            match LoadImageW(Some(m.into()), PCWSTR(1 as _), IMAGE_ICON, px, px, LR_DEFAULTCOLOR) {
+                Ok(h) => Self { h: HICON(h.0), own: true },
+                Err(_) => Self { h: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), own: false },
+            }
+        }
+    }
+}
+impl Drop for Icon {
+    fn drop(&mut self) { if self.own { unsafe { let _ = DestroyIcon(self.h); } } }
+}
+
+/// Menu escuro quando o Windows está no tema escuro. Funções sem nome público do uxtheme (as mesmas
+/// que os navegadores usam); se sumirem, o menu só fica claro.
+fn follow_dark_theme(first: bool) {
+    unsafe {
+        let Ok(m) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if first {
+            if let Some(f) = GetProcAddress(m, PCSTR(135 as _)) {
+                std::mem::transmute::<_, unsafe extern "system" fn(i32) -> i32>(f)(1); // SetPreferredAppMode(AllowDark)
+            }
+        }
+        if let Some(f) = GetProcAddress(m, PCSTR(136 as _)) {
+            std::mem::transmute::<_, unsafe extern "system" fn()>(f)(); // FlushMenuThemes
+        }
+        let _ = FreeLibrary(m);
+    }
+}
+
+unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let t = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Tray;
+    if t.is_null() { return DefWindowProcW(h, msg, wp, lp); }
+    let t = &*t;
+    match msg {
+        WM_TRAY => match lp.0 as u32 & 0xFFFF {
+            NIN_SELECT | NIN_KEYSELECT => t.open_ui(),
+            WM_CONTEXTMENU => t.show_menu(wp.0 as u16 as i16 as i32, (wp.0 >> 16) as u16 as i16 as i32),
+            _ => {}
+        },
+        WM_OPEN_UI => t.open_ui(),
+        WM_ASK if wp.0 == Ask::Seek as usize => t.sound(Sound::Seek(lp.0 as u32, (lp.0 as i64 >> 32) as f32 / 1000.)),
+        WM_ASK => t.ask(wp.0, lp.0 as u32),
+        WM_HOTKEY => { let k = t.keys.borrow().get((wp.0 as i32 - HOTKEY) as usize).copied(); if let Some((a, n)) = k { t.ask(a as usize, n) } }
+        WM_COMMAND => t.command(wp.0 & 0xFFFF),
+        WM_TIMER => t.tick(),
+        WM_CLOSE => t.quit(),
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION => { if wp.0 != 0 { t.quit(); } }
+        WM_WTSSESSION_CHANGE => t.session(wp.0),
+        WM_SETTINGCHANGE => follow_dark_theme(false),
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            let old = t.icon.replace(Icon::load());
+            if t.added.get() { let _ = Shell_NotifyIconW(NIM_MODIFY, &t.data()); }
+            drop(old); // só depois de a bandeja trocar
+        }
+        WM_DESTROY => { t.remove_icon(); PostQuitMessage(0); }
+        m if m == t.taskbar_created => { t.added.set(false); t.add_icon(); } // o Explorer reiniciou
+        _ => return DefWindowProcW(h, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+// WM_WTSSESSION_CHANGE: conectar e desconectar a tela. Bloquear a tela (7) não para nada: a call continua.
+const WTS_CONSOLE_CONNECT: usize = 1;
+const WTS_CONSOLE_DISCONNECT: usize = 2;
+const WTS_REMOTE_CONNECT: usize = 3;
+const WTS_REMOTE_DISCONNECT: usize = 4;
+windows_core::link!("wtsapi32.dll" "system" fn WTSRegisterSessionNotification(h: HWND, flags: u32) -> i32);
+
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+
+/// Segunda abertura: pede ao motor vivo que abra a janela, para nunca haver duas.
+fn ask_open_ui(s: &Shared) {
+    unsafe {
+        for _ in 0..50 {
+            if let Ok(h) = FindWindowW(&class_name(), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                if PostMessageW(Some(h), WM_OPEN_UI, WPARAM(0), LPARAM(0)).is_ok() { return; }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if live_ui(s).is_none() { let _ = spawn_self("--ui"); }
+}
+
+/// Processo do motor: áudio + bandeja. Volta quando o usuário sai (ou já havia outro motor).
+pub fn run_engine(hidden: bool) {
+    let s = shared::open();
+    let Some(_instance) = acquire_instance(s) else {
+        if !hidden { ask_open_ui(s); }
+        return;
+    };
+    s.quit.store(0, Release);
+    super::update::clean();
+    s.status.store(Status::Starting as u32, Relaxed);
+    s.muted.store(0, Relaxed);
+    repair_autostart();
+    let mut cfg = Config::load();
+    if cfg.autostart != autostart_enabled() { cfg.autostart = !cfg.autostart; let _ = cfg.save(); }
+    s.apply(&cfg);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        follow_dark_theme(true);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = class_name();
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() });
+        let tray = Box::new(Tray::new(s));
+        // Janela comum (oculta), não message-only: essas não recebem o aviso TaskbarCreated.
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, &class, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None);
+        *tray.engine.borrow_mut() = Some(super::engine::Engine::start(s));
+        if let Ok(hwnd) = hwnd {
+            tray.hwnd.set(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*tray as *const Tray as isize);
+            // Rodando como administrador, o Explorer comum ainda precisa conseguir avisar.
+            for m in [tray.taskbar_created, WM_TRAY, WM_OPEN_UI, WM_ASK] { let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None); }
+            WTSRegisterSessionNotification(hwnd, 0 /* só esta sessão */);
+            tray.bind();
+            tray.tick();
+            if !hidden { tray.open_ui(); }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 { DispatchMessageW(&msg); }
+        } else {
+            // Sem bandeja (não deveria acontecer): o áudio continua e a janela controla.
+            if !hidden { let _ = spawn_self("--ui"); }
+            while s.quit.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(1)); }
+        }
+        // Um driver travado não pode deixar um processo fantasma segurando o microfone.
+        std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(5)); std::process::exit(0) });
+        drop(tray.engine.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn autostart_ida_e_volta() {
+        // Só com valor próprio de teste: nunca toca no "Ruitano" real.
+        if std::env::var("NITIDO_INSTANCE").unwrap_or_default().is_empty() { return; }
+        set_autostart(true);
+        let (on, v) = (autostart_enabled(), read_run());
+        set_autostart(false);
+        assert!(on && !autostart_enabled());
+        assert_eq!(v, run_command());
+        assert!(v.unwrap().starts_with('"'));
+    }
+    #[test]
+    fn tecla_de_cada_efeito() {
+        let mut c = Config::default();
+        let mut go = |a, n| { pick_effect(&mut c, a, n); if c.effect_on { efeitos::index_of(&c.effect) } else { 0 } };
+        assert_eq!((go(Ask::EffectKey, 5), go(Ask::EffectKey, 2), go(Ask::EffectKey, 2), go(Ask::EffectKey, 2)), (5, 2, 0, 2), "liga, troca, desliga, liga");
+        assert_eq!((go(Ask::Effect, 2), go(Ask::ToggleEffect, 0), go(Ask::ToggleEffect, 0), go(Ask::Effect, 0), go(Ask::Effect, 99)), (2, 0, 2, 0, 0));
+    }
+    #[test]
+    fn comandos_do_stream_deck() {
+        let b = || Board { pads: vec![crate::sons::Pad { id: 7, name: "Minha Buzina".into(), ..Default::default() }], ..Default::default() };
+        let p = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), b);
+        assert_eq!((p(&["--ui"]), p(&["--hidden"]), p(&[])), (None, None, None));
+        assert_eq!(p(&["--tocar", "7"]), Some(vec![(Ask::Play, 7)]));
+        assert_eq!(p(&["--tocar", "minha buzina"]), Some(vec![(Ask::Play, 7)]));
+        assert_eq!((p(&["--tocar", "outra"]), p(&["--tocar"])), (Some(vec![]), Some(vec![])));
+        assert_eq!(p(&["--mudo", "--parar"]), Some(vec![(Ask::Mute, 0), (Ask::StopAll, 0)]));
+        assert_eq!((p(&["--efeito", "robo"]), p(&["--efeito"]), p(&["--filtro"])), (Some(vec![(Ask::Effect, 5)]), Some(vec![(Ask::ToggleEffect, 0)]), Some(vec![(Ask::Filter, 0)])));
+        for (_, _, c) in ACTS { assert_eq!(p(&[c]).unwrap().len(), 1, "{c}"); }
+    }
+    /// Linha de comando, atalho global e recarga, pela janela de mensagens de verdade. Sem motor de áudio.
+    #[test]
+    #[ignore = "registra uma tecla global de verdade"]
+    fn comandos_e_atalhos() {
+        if std::env::var("NITIDO_INSTANCE").unwrap_or_default().is_empty() { return; }
+        let s = shared::open();
+        let k = 0x7_0086; // Ctrl + Alt + Shift + F23
+        Board { keys: [k, 0, 0, 0], ..Default::default() }.save().unwrap();
+        unsafe {
+            let class = class_name();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() });
+            let t = Box::new(Tray::new(s));
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, &class, None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+            t.hwnd.set(h);
+            SetWindowLongPtrW(h, GWLP_USERDATA, &*t as *const Tray as isize);
+            t.bind();
+            assert_eq!(*t.keys.borrow(), [(Ask::Mute, 0)]);
+            assert!(RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(k >> 16), k & 0xFFFF).is_err(), "a tecla e nossa");
+            let pump = || { let mut m = MSG::default(); while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } };
+            let run = |a: &[&str]| { let r = from_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()); pump(); r };
+            let v = |a: &std::sync::atomic::AtomicU32| a.load(Relaxed);
+            assert!(!run(&["--ui"]) && !run(&["--hidden"]));
+            assert!(run(&["--mudo"]) && v(&s.muted) == 1);
+            PostMessageW(Some(h), WM_HOTKEY, WPARAM(HOTKEY as usize), LPARAM(0)).unwrap();
+            pump();
+            assert_eq!(v(&s.muted), 0, "atalho");
+            assert!(run(&["--efeito", "robo"]) && v(&s.effect) == 5 && Config::load().effect_on);
+            run(&["--efeito"]);
+            assert_eq!((v(&s.effect), Config::load().effect), (0, "robo".to_string()));
+            run(&["--efeito"]);
+            assert_eq!(v(&s.effect), 5, "liga de novo o mesmo");
+            run(&["--efeito", "nenhum"]);
+            assert_eq!(v(&s.effect), 0);
+            let r = |n| { send(Ask::EffectKey, n); pump(); v(&s.effect) };
+            assert_eq!((r(5), r(2), r(2), r(2)), (5, 2, 0, 2), "a tecla liga, troca e desliga");
+            let on = v(&s.enabled);
+            run(&["--filtro"]);
+            assert_ne!(v(&s.enabled), on);
+            assert!(run(&["--tocar", "nao existe"]) && run(&["--parar"]));
+            Board::default().save().unwrap();
+            send(Ask::Reload, 0);
+            pump();
+            assert!(t.keys.borrow().is_empty() && RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(k >> 16), k & 0xFFFF).is_ok(), "solta a tecla");
+            let _ = UnregisterHotKey(None, 1);
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(h);
+            t.child.take();
+        }
+    }
+    #[test]
+    fn dica_cabe_no_limite() {
+        for st in 0..8 {
+            let s: Shared = unsafe { std::mem::zeroed() };
+            s.status.store(st, Relaxed);
+            assert!(tip_text(&s).encode_utf16().count() < 128);
+        }
+    }
+}

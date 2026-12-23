@@ -1,0 +1,187 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+pub const VOICE_MIN: f32 = 0.5;
+pub const VOICE_MAX: f32 = 4.0;
+/// Persistido em %APPDATA%\Nitido\config.json. So a UI/bandeja grava; o motor rele quando
+/// `Shared::config_gen` muda.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Ganho linear da voz filtrada, VOICE_MIN..=VOICE_MAX. 1 = como sai do filtro.
+    pub voice_volume: f32,
+    pub enabled: bool,
+    /// None = microfone padrao do Windows (nunca um cabo virtual).
+    pub mic_id: Option<String>,
+    pub intensity: f32, // 0..=1
+    pub echo_cancel: bool,
+    pub app_audio: bool,
+    /// Nome do executavel (ex.: "Spotify.exe"); o PID muda, o nome nao.
+    pub app_exe: Option<String>,
+    pub app_volume: f32, // 0..=2
+    pub autostart: bool,
+    /// identificador em `EFFECTS`: o ultimo escolhido, para o atalho poder religar
+    pub effect: String,
+    pub effect_on: bool,
+    pub effect_amount: f32, // 0..=1
+    pub duck: bool,
+    pub pads_volume: f32,  // 0..=2
+    pub pads_monitor: f32, // 0..=1
+    /// procurar versao nova ao abrir a janela
+    pub check_updates: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self { voice_volume: 1.0, enabled: true, mic_id: None, intensity: 0.7, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
+    }
+}
+fn defaults() -> Map<String, Value> {
+    match serde_json::to_value(Config::default()) { Ok(Value::Object(m)) => m, _ => Map::new() }
+}
+/// Antivirus, backup ou o outro processo do Nitido podem segurar o arquivo por um instante. "Em uso" (32)
+/// se resolve logo e espera ate 1 s; falta de permissao quase nunca se resolve.
+fn retry<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut left = 60;
+    loop {
+        match f() {
+            Err(e) if left > 0 && e.kind() != std::io::ErrorKind::NotFound => left -= if e.raw_os_error() == Some(32) { 1 } else { 10 },
+            r => return r,
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+impl Config {
+    pub fn path() -> PathBuf {
+        // Testes nunca chegam perto das preferencias de verdade.
+        if cfg!(test) { return std::env::temp_dir().join(format!("nitido-teste-{}", std::process::id())).join("config.json"); }
+        // Vazia ou relativa cairia na pasta atual do programa.
+        let var = |n: &str| std::env::var_os(n).map(PathBuf::from).filter(|p| p.is_absolute());
+        let base = var("APPDATA").or_else(|| Some(var("USERPROFILE")?.join("AppData").join("Roaming"))).or_else(|| var("XDG_CONFIG_HOME")).unwrap_or_else(std::env::temp_dir);
+        base.join("Nitido").join("config.json")
+    }
+    pub fn load() -> Self { Self::from_map(read(&Self::path())) }
+    /// Um campo estragado (ou de tipo trocado por outra versao) volta ao padrao sozinho, sem levar os outros.
+    fn from_map(m: Map<String, Value>) -> Self {
+        let mut good = defaults();
+        for (k, v) in m {
+            let Some(old) = good.get(&k).cloned() else { continue };
+            good.insert(k.clone(), v);
+            if serde_json::from_value::<Self>(Value::Object(good.clone())).is_err() { good.insert(k, old); }
+        }
+        let mut c: Self = serde_json::from_value(Value::Object(good)).unwrap_or_default();
+        c.intensity = c.intensity.clamp(0., 1.);
+        c.app_volume = c.app_volume.clamp(0., 2.);
+        c.voice_volume = c.voice_volume.clamp(VOICE_MIN, VOICE_MAX);
+        (c.effect_amount, c.pads_volume, c.pads_monitor) = (c.effect_amount.clamp(0., 1.), c.pads_volume.clamp(0., 2.), c.pads_monitor.clamp(0., 1.));
+        c.mic_id = c.mic_id.filter(|s| !s.is_empty());
+        c.app_exe = c.app_exe.filter(|s| !s.is_empty());
+        c
+    }
+    pub fn save(&self) -> std::io::Result<()> { self.save_to(&Self::path()) }
+    fn save_to(&self, p: &Path) -> std::io::Result<()> {
+        /// Campos de uma versao mais nova continuam no arquivo.
+        #[derive(Serialize)]
+        struct File<'a> { #[serde(flatten)] c: &'a Config, #[serde(flatten)] extra: Map<String, Value> }
+        let known = defaults();
+        let mut extra = read(p);
+        extra.retain(|k, _| !known.contains_key(k));
+        let data = serde_json::to_vec_pretty(&File { c: self, extra })?;
+        write_file(p, &data)
+    }
+}
+/// Troca o arquivo por inteiro: quem le ve o antigo ou o novo, nunca a metade.
+pub(crate) fn write_file(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
+    let tmp = p.with_extension("tmp");
+    retry(|| {
+        write_alone(&tmp, data)?;
+        // Se o outro processo gravou e ja renomeou o mesmo temporario, grava o nosso de novo.
+        std::fs::rename(&tmp, p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { std::io::Error::other(e) } else { e })
+    })
+}
+fn read(p: &Path) -> Map<String, Value> {
+    let b = retry(|| std::fs::read(p)).unwrap_or_default();
+    serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).unwrap_or_default()
+}
+/// Janela e bandeja usam o mesmo temporario: so um por vez, para nunca misturar dois textos. Vai ate o
+/// disco antes da troca de nome; senao uma queda de energia deixaria o arquivo cheio de zeros.
+fn write_alone(tmp: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    { use std::os::windows::fs::OpenOptionsExt; o.share_mode(0); }
+    let mut f = o.open(tmp)?;
+    std::io::Write::write_all(&mut f, data)?;
+    f.sync_all()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nitido-config-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d.join("config.json")
+    }
+    fn parse(s: &str) -> Config { Config::from_map(serde_json::from_str(s).unwrap()) }
+    #[test]
+    fn campo_ruim_nao_leva_os_outros() {
+        let c = parse(r#"{"enabled":false,"intensity":"alta","mic_id":7,"app_volume":1e9,"app_exe":"Spotify.exe","echo_cancel":true,"novo":[1]}"#);
+        assert_eq!(c, Config { enabled: false, app_exe: Some("Spotify.exe".into()), echo_cancel: true, app_volume: 2., ..Default::default() });
+        assert_eq!(parse(r#"{"intensity":null,"app_volume":-3,"mic_id":""}"#), Config { app_volume: 0., ..Default::default() });
+    }
+    #[test]
+    fn arquivo_estragado_e_versao_futura() {
+        let p = dir("ruim");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        for b in [&b""[..], b"{", b"[]", b"null", &[0u8; 300], b"\xFF\xFE{\0}\0"] {
+            std::fs::write(&p, b).unwrap();
+            assert_eq!(Config::from_map(read(&p)), Config::default());
+        }
+        std::fs::write(&p, "\u{feff}{\"intensity\":0.25,\"versao\":9,\"equalizador\":{\"graves\":2}}").unwrap();
+        let c = Config::from_map(read(&p));
+        assert_eq!(c.intensity, 0.25);
+        Config { enabled: false, ..c.clone() }.save_to(&p).unwrap();
+        let m = read(&p);
+        assert_eq!((m["equalizador"]["graves"].as_i64(), m["versao"].as_i64(), m["enabled"].as_bool()), (Some(2), Some(9), Some(false)));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+    #[test]
+    fn gravacoes_simultaneas() {
+        let p = dir("juntas");
+        Config::default().save_to(&p).unwrap();
+        std::thread::scope(|s| {
+            for k in 0..4 {
+                let p = &p;
+                s.spawn(move || for i in 0..40 {
+                    // Tamanhos bem diferentes: uma mistura de dois textos nao passaria na leitura.
+                    let c = Config { app_exe: Some("x".repeat(1 + 700 * k)), intensity: i as f32 / 40., ..Default::default() };
+                    c.save_to(p).unwrap();
+                });
+            }
+            for _ in 0..300 {
+                let b = retry(|| std::fs::read(&p)).unwrap();
+                assert!(serde_json::from_slice::<Config>(&b).is_ok(), "leu pela metade: {} bytes", b.len());
+            }
+        });
+        assert!(!p.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+    #[test]
+    fn somente_leitura() {
+        let p = dir("leitura");
+        Config::default().save_to(&p).unwrap();
+        let mut a = std::fs::metadata(&p).unwrap().permissions();
+        a.set_readonly(true);
+        std::fs::set_permissions(&p, a).unwrap();
+        let r = Config { enabled: false, ..Default::default() }.save_to(&p);
+        println!("gravar por cima de somente leitura: {r:?}");
+        let c = Config::from_map(read(&p));
+        assert_eq!(c.enabled, r.is_err(), "o arquivo tem de ficar inteiro nos dois casos");
+        let mut a = std::fs::metadata(&p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        a.set_readonly(false);
+        let _ = std::fs::set_permissions(&p, a);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+}
