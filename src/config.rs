@@ -13,6 +13,11 @@ pub struct Config {
     /// alta de call ela fica (ver `dsp::mix::Volume`).
     pub voice_volume: f32,
     pub enabled: bool,
+    /// identificador em `timbre::PRESETS`, e os tres controles em dB (o preset os preenche, a pessoa ajusta)
+    pub tone: String,
+    pub tone_low: f32,
+    pub tone_clear: f32,
+    pub tone_air: f32,
     /// None = microfone padrao do Windows (nunca um cabo virtual).
     pub mic_id: Option<String>,
     pub intensity: f32, // 0..=1
@@ -34,7 +39,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { voice_volume: 1.0, enabled: true, mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
+        Self { voice_volume: 1.0, enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
     }
 }
 fn defaults() -> Map<String, Value> {
@@ -75,6 +80,7 @@ impl Config {
         c.app_volume = c.app_volume.clamp(0., 2.);
         c.voice_volume = c.voice_volume.clamp(VOICE_MIN, VOICE_MAX);
         (c.effect_amount, c.pads_volume, c.pads_monitor) = (c.effect_amount.clamp(0., 1.), c.pads_volume.clamp(0., 2.), c.pads_monitor.clamp(0., 1.));
+        for v in [&mut c.tone_low, &mut c.tone_clear, &mut c.tone_air] { *v = v.clamp(-crate::dsp::timbre::RANGE, crate::dsp::timbre::RANGE); }
         c.mic_id = c.mic_id.filter(|s| !s.is_empty());
         c.app_exe = c.app_exe.filter(|s| !s.is_empty());
         c

@@ -4,3 +4,4 @@ pub mod denoise;
 pub mod efeitos;
 pub mod mix;
 pub mod ring;
+pub mod timbre;

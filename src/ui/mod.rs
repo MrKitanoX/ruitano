@@ -6,6 +6,7 @@ mod raster;
 mod state;
 mod sys;
 mod tabs;
+mod tone;
 mod theme;
 mod update;
 mod view;
@@ -57,7 +58,7 @@ impl App {
         let mut voice = voice::VoiceTest::default();
         voice.seen = fake.as_ref().is_some_and(|f| f.testing());
         let mut tab = tabs::Tab::Voice;
-        if let (true, Ok(n)) = (fake.is_some(), std::env::var("NITIDO_TAB")) { tab = tabs::TABS[n.parse::<usize>().unwrap_or(0).min(4)].0; }
+        if let (true, Ok(n)) = (fake.is_some(), std::env::var("NITIDO_TAB")) { tab = tabs::TABS[n.parse::<usize>().unwrap_or(0).min(tabs::TABS.len() - 1)].0; }
         let up = update::Updater::default();
         if fake.is_some() && std::env::var("NITIDO_FAKE").is_ok_and(|f| f == "atualiza") { up.set(update::Stage::Found(crate::platform::update::example())); }
         let real = fake.is_none();
@@ -185,6 +186,24 @@ mod tests {
         click(&ctx, &mut app, 334.0, 396.0);
         assert_eq!((sh.test_start.load(Relaxed), sh.test_stop.load(Relaxed)), (1, 1), "parar");
         sh.test_state.store(0, Relaxed);
+        // timbre: preset, controle, comparar e desfazer
+        app.go(tabs::Tab::Tone);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 100.0, 210.0);
+        assert_eq!((sh.tone(), app.m.cfg.tone.as_str()), ((3, crate::dsp::timbre::PRESETS[3].eq), "locutor"), "locutor");
+        click(&ctx, &mut app, 334.0, 300.0);
+        assert_eq!((sh.test_start.load(Relaxed), sh.test_loop.load(Relaxed)), (2, 1), "comparar");
+        sh.test_state.store(3, Relaxed);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 60.0, 130.0);
+        assert_eq!((sh.tone(), sh.test_stop.load(Relaxed)), ((0, [0.0; 3]), 1), "natural, sem parar de tocar");
+        click(&ctx, &mut app, 334.0, 300.0);
+        assert_eq!(sh.test_stop.load(Relaxed), 2, "parar");
+        sh.test_state.store(0, Relaxed);
+        click(&ctx, &mut app, 370.0, 386.0);
+        assert_eq!(sh.tone().1, [12.0, 0.0, 0.0], "grave no maximo");
+        click(&ctx, &mut app, 330.0, 39.0);
+        assert_eq!(sh.tone().1, [0.0; 3], "desfazer");
         // abas: efeito, editor de som, atalhos e sobre
         app.go(tabs::Tab::Effects);
         frame(&ctx, &mut app, vec![]);

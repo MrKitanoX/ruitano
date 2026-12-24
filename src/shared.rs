@@ -42,6 +42,11 @@ pub struct Shared {
     /// motor -> UI: id de cada som tocando (0 = livre) e quanto ja tocou, em decimos de segundo
     pub playing: [AtomicU32; PLAYING],
     pub playing_at: [AtomicU32; PLAYING],
+    /// indice em `dsp::timbre::PRESETS`, e grave, clareza e brilho em dB (bits f32)
+    pub tone: AtomicU32,
+    pub tone_eq: [AtomicU32; 3],
+    /// proximo teste: 0 = original e depois filtrado; 1 = so o filtrado, repetindo ate parar, para comparar timbres
+    pub test_loop: AtomicU32,
 }
 pub const PLAYING: usize = 8;
 #[repr(u32)]
@@ -65,10 +70,14 @@ impl Shared {
         setf(&self.voice_volume, c.voice_volume);
         self.effect.store(if c.effect_on { crate::dsp::efeitos::index_of(&c.effect) } else { 0 }, Relaxed);
         setf(&self.effect_amount, c.effect_amount);
+        self.tone.store(crate::dsp::timbre::index_of(&c.tone), Relaxed);
+        for (a, v) in self.tone_eq.iter().zip([c.tone_low, c.tone_clear, c.tone_air]) { setf(a, v); }
         self.duck.store(c.duck as u32, Relaxed);
         setf(&self.pads_volume, c.pads_volume);
         setf(&self.pads_monitor, c.pads_monitor);
     }
+    /// O timbre pronto para `Timbre::process`.
+    pub fn tone(&self) -> (u32, [f32; 3]) { (self.tone.load(Relaxed), std::array::from_fn(|i| getf(&self.tone_eq[i]))) }
     /// Volume da voz pronto para usar: 0,5 a 4 (+12 dB). Zero (memoria recem-criada) ou lixo valem 1.
     pub fn voice_gain(&self) -> f32 {
         let v = getf(&self.voice_volume);
@@ -98,6 +107,9 @@ pub fn security() -> Option<*const windows::Win32::Security::SECURITY_ATTRIBUTES
     });
     (p != 0).then_some(p as *const _)
 }
+// Versoes diferentes dividem a regiao durante a atualizacao, e o instalador a usa para fechar a antiga: campos
+// novos so no fim, e dentro da mesma pagina de memoria.
+const _: () = assert!(std::mem::size_of::<Shared>() <= 4096);
 /// Abre (ou cria, zerada) a regiao "Local\\NitidoShared3". Vive ate o fim do processo.
 #[cfg(windows)]
 pub fn open() -> &'static Shared {

@@ -4,14 +4,14 @@
 //! O supervisor entrega streams prontos por caixas de correio atômicas (`Port`) e recebe os velhos de
 //! volta pelo mesmo caminho para destruí-los fora do caminho quente.
 //!
-//! mic → eco (opcional) → DFN3 → + som do app → limitador → fila → saída do microfone virtual
+//! mic → eco (opcional) → DFN3 → timbre → efeito → volume → + som do app → limitador → fila → saída do microfone virtual
 //!
 //! Teste sem microfone virtual: `NITIDO_OUT=null` descarta a saída num relógio de 10 ms. Só vale em
 //! build de debug, em `cargo test` ou com `NITIDO_INSTANCE` definida; o usuário final nunca cai nele.
 use super::apps::AppCapture;
 use super::devices::{enumerator, open_device, scan, Com, Snapshot};
 use crate::config::Config;
-use crate::dsp::{aec::{self, EchoCanceller}, denoise::{self, Denoiser}, efeitos::Effects, mix::{DriftFifo, Gate, Mixer, MIX_LATENCY}, ring::{ring, RingRx}};
+use crate::dsp::{aec::{self, EchoCanceller}, denoise::{self, Denoiser}, efeitos::Effects, mix::{DriftFifo, Gate, Mixer}, ring::{ring, RingRx}, timbre::Timbre};
 use crate::shared::{getf, setf, Shared, Status};
 use crate::HOP;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
@@ -632,13 +632,13 @@ impl Drop for Take {
 
 /// Etapa da voz na thread de áudio: o filtro da call e, durante o teste, a gravação. Com o filtro
 /// desligado o teste roda o modelo só para gravar, e a call continua com o som original de sempre.
-struct Voice { den: Denoiser, /** volume e limitador só da gravação do teste, iguais aos da call */ loud: Mixer, /** efeito só da gravação do teste */ fx: Effects, mic: Delay, same: Delay, dry: Delay, late: usize, age: u32, settle: u32, proc: u32, live_dry: bool }
+struct Voice { den: Denoiser, mic: Delay, same: Delay, dry: Delay, late: usize, age: u32, settle: u32, proc: u32, live_dry: bool }
 impl Voice {
-    fn new() -> Self { Self { den: Denoiser::new(), loud: Mixer::new(), fx: Effects::new(), mic: Delay::new(), same: Delay::new(), dry: Delay::new(), late: 0, age: 0, settle: 0, proc: PROC_READY, live_dry: false } }
+    fn new() -> Self { Self { den: Denoiser::new(), mic: Delay::new(), same: Delay::new(), dry: Delay::new(), late: 0, age: 0, settle: 0, proc: PROC_READY, live_dry: false } }
     fn reset(&mut self) { self.den.reset(); self.proc = PROC_READY }
     /// `f` = voz depois do eco; `mic` = o microfone cru do mesmo quadro; `late` = atraso do eco nele.
     /// Devolve `true` quando a gravação encheu.
-    fn process(&mut self, f: &mut [f32; HOP], mic: &[f32; HOP], late: usize, on: bool, intensity: f32, gain: f32, fx: (u32, f32), take: Option<&mut Take>) -> bool {
+    fn process(&mut self, f: &mut [f32; HOP], mic: &[f32; HOP], late: usize, on: bool, intensity: f32, take: Option<&mut Take>) -> bool {
         if take.is_some() { self.age = self.age.saturating_add(1); self.settle = SETTLE } else { self.age = 0; self.settle = self.settle.saturating_sub(1) }
         let busy = take.is_some() || self.settle > 0;
         if busy || self.live_dry {
@@ -654,13 +654,10 @@ impl Voice {
         if on || ready { self.den.process(f, intensity); self.proc = (self.proc + 1).min(PROC_READY) } else { self.den.bypass(f); self.proc = 0 }
         let full = match take {
             Some(t) if ready => {
-                // O teste mostra a voz como a call a ouve: com o efeito, o volume pedido e o limitador. O original fica cru.
-                let mut y = *f;
-                self.fx.process(&mut y, fx.0, fx.1);
-                self.loud.process(&mut y, gain, None, 0.);
-                self.proc >= PROC_READY && t.push(&self.same.read(denoise::LATENCY + MIX_LATENCY), &y)
+                // Guarda a voz só filtrada: timbre, efeito e volume entram ao tocar, e dá para trocá-los enquanto se ouve.
+                self.proc >= PROC_READY && t.push(&self.same.read(denoise::LATENCY), f)
             }
-            _ => { self.loud = Mixer::new(); false }
+            _ => false,
         };
         let dry = !on && busy && (ready || self.live_dry);
         if dry || self.live_dry {
@@ -672,9 +669,27 @@ impl Voice {
     }
 }
 
-/// O que toca em cada quadro: original, pausa, filtrado. O mesmo ganho para os dois.
-struct Script { take: Box<Take>, k: u32, halt: bool, over: bool }
+/// O que a call faz com a voz depois do filtro: timbre, efeito, volume e limitador, com os ajustes daquele instante.
+struct Finish { tone: Timbre, fx: Effects, loud: Mixer }
+impl Finish {
+    fn new() -> Self { Self { tone: Timbre::new(), fx: Effects::new(), loud: Mixer::new() } }
+    fn process(&mut self, f: &mut [f32; HOP], s: &Shared) {
+        let (p, eq) = s.tone();
+        self.tone.process(f, p, eq);
+        self.fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
+        self.loud.process(f, s.voice_gain(), None, 0.);
+    }
+}
+/// O que toca em cada quadro: original, pausa, filtrado. O original fica cru. Com `again`, só o filtrado, repetindo.
+struct Script { take: Box<Take>, k: u32, halt: bool, over: bool, again: bool, finish: Option<(Finish, &'static Shared)> }
 impl Script {
+    fn new(take: Box<Take>, again: bool, s: &'static Shared) -> Self {
+        let mut f = Finish::new();
+        // Passa a gravação uma vez, muda: o volume já começa sabendo o nível da voz, como na call.
+        for c in take.filt[..take.n].chunks_exact(HOP) { f.process(&mut c.try_into().unwrap(), s) }
+        let k = if again { (take.n / HOP) as u32 + PAUSE } else { 0 };
+        Self { take, k, halt: false, over: false, again, finish: Some((f, s)) }
+    }
     /// Preenche um quadro. Com `stop`, este quadro some em fade e é o último com som.
     fn next(&mut self, b: &mut [f32; HOP], stop: bool) {
         b.fill(0.);
@@ -683,7 +698,9 @@ impl Script {
         let (src, i) = if self.k < n { (&self.take.raw, self.k) } else { (&self.take.filt, self.k.wrapping_sub(n + PAUSE)) };
         if i < n {
             let at = i as usize * HOP;
-            for (j, (o, v)) in b.iter_mut().zip(&src[at..at + HOP]).enumerate() {
+            let mut x: [f32; HOP] = src[at..at + HOP].try_into().unwrap();
+            if self.k >= n { if let Some((f, s)) = &mut self.finish { f.process(&mut x, s) } }
+            for (j, (o, v)) in b.iter_mut().zip(&x).enumerate() {
                 let up = (j + 1) as f32 / HOP as f32;
                 let g = if i == 0 { up } else { 1. } * if i == n - 1 || stop { 1. - up } else { 1. };
                 *o = v.clamp(-1., 1.) * g * PLAY_GAIN;
@@ -692,6 +709,8 @@ impl Script {
         self.k += 1;
         self.halt = stop;
         self.over = self.k >= 2 * n + PAUSE;
+        // Volta para a pausa entre as duas partes, e dela para o filtrado.
+        if self.over && self.again && !stop { (self.k, self.over) = (n, false) }
     }
 }
 
@@ -699,22 +718,23 @@ const PLAYING: u32 = 0;
 const FAILED: u32 = 2;
 struct PlayCtl { stop: AtomicBool, pos: AtomicU32, end: AtomicU32 }
 /// Reprodução na saída padrão do usuário, em thread própria, longe da thread de áudio da call.
-struct Player { ctl: Arc<PlayCtl>, frames: u32, th: Option<JoinHandle<()>> }
+struct Player { ctl: Arc<PlayCtl>, frames: u32, again: bool, th: Option<JoinHandle<()>> }
 impl Player {
-    fn start(s: &'static Shared, take: Box<Take>, null: bool, stop_gen: u32) -> Self {
+    fn start(s: &'static Shared, take: Box<Take>, null: bool, stop_gen: u32, again: bool) -> Self {
         let ctl = Arc::new(PlayCtl { stop: AtomicBool::new(false), pos: AtomicU32::new(0), end: AtomicU32::new(PLAYING) });
         let (c, frames) = (ctl.clone(), (take.n / HOP) as u32);
         let th = std::thread::Builder::new().name("nitido-teste".into()).spawn(move || {
             let _com = Com::new();
-            let r = play(s, Script { take, k: 0, halt: false, over: false }, null, stop_gen, &c);
+            let r = play(s, Script::new(take, again, s), null, stop_gen, &c);
             c.end.store(if r.is_ok() { 1 } else { FAILED }, Release);
         }).ok();
         if th.is_none() { ctl.end.store(FAILED, Release) }
-        Self { ctl, frames, th }
+        Self { ctl, frames, again, th }
     }
     /// (test_state, progresso da etapa)
     fn stage(&self) -> (u32, f32) {
         let (k, n) = (self.ctl.pos.load(Relaxed), self.frames.max(1));
+        if self.again { return (3, (k.saturating_sub(n + PAUSE) as f32 / n as f32).min(1.)) }
         if k < n + PAUSE { (2, (k as f32 / n as f32).min(1.)) } else { (3, ((k - n - PAUSE) as f32 / n as f32).min(1.)) }
     }
 }
@@ -759,9 +779,9 @@ fn play(s: &Shared, mut script: Script, null: bool, stop_gen: u32, c: &PlayCtl) 
 
 enum Phase { Idle, /** esperando o microfone abrir */ Arming(Instant), /** não há onde tocar: passa por 1 para a janela perceber a nova tentativa */ Refused(Instant), Recording(Arc<AtomicU32>), Playing(Player), Failed }
 /// Máquina de estados do teste. Roda no supervisor, o único que escreve test_state e test_progress.
-struct VoiceTest { phase: Phase, start: u32, stop: u32, /** reproduções terminando o fade */ old: Vec<Player> }
+struct VoiceTest { phase: Phase, again: bool, start: u32, stop: u32, /** reproduções terminando o fade */ old: Vec<Player> }
 impl VoiceTest {
-    fn new(s: &Shared) -> Self { Self { phase: Phase::Idle, start: s.test_start.load(Relaxed), stop: s.test_stop.load(Relaxed), old: vec![] } }
+    fn new(s: &Shared) -> Self { Self { phase: Phase::Idle, again: false, start: s.test_start.load(Relaxed), stop: s.test_stop.load(Relaxed), old: vec![] } }
     fn busy(&self) -> bool { !matches!(self.phase, Phase::Idle | Phase::Failed) || !self.old.is_empty() }
     /// Interrompe o que houver e descarta a gravação.
     fn cancel(&mut self, c: &Ctl) {
@@ -777,6 +797,7 @@ impl VoiceTest {
         let halt = stop != self.stop || !v_open(s) || s.quit.load(Relaxed) != 0;
         (self.start, self.stop) = (start, stop);
         if started || halt { self.cancel(c) }
+        if started { self.again = s.test_loop.load(Relaxed) != 0 }
         if started && !halt { self.phase = if out_ok || null { Phase::Arming(Instant::now()) } else { Phase::Refused(Instant::now()) } }
         if matches!(self.phase, Phase::Refused(t) if t.elapsed() > Duration::from_millis(250)) { self.phase = Phase::Failed }
         if let Phase::Arming(t) = self.phase {
@@ -790,7 +811,7 @@ impl VoiceTest {
         if !mic_ok && matches!(self.phase, Phase::Recording(_)) { self.cancel(c) }
         if let Some(t) = c.take_done.swap(None) {
             // Uma gravação cancelada pode ter acabado no mesmo instante: só vale a atual.
-            if matches!(&self.phase, Phase::Recording(p) if Arc::ptr_eq(p, &t.pos)) { self.phase = Phase::Playing(Player::start(s, t, null, stop)) }
+            if matches!(&self.phase, Phase::Recording(p) if Arc::ptr_eq(p, &t.pos)) { self.phase = Phase::Playing(Player::start(s, t, null, stop, self.again)) }
         }
         if let Phase::Playing(p) = &self.phase {
             match p.ctl.end.load(Acquire) { PLAYING => {} FAILED => self.phase = Phase::Failed, _ => self.phase = Phase::Idle }
@@ -817,7 +838,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
     let (mut voice, mut echo) = (Voice::new(), Echo::new());
     let mut take: Option<Box<Take>> = None;
     let mut mixer = Mixer::new();
-    let (mut fx, mut gate) = (Effects::new(), Gate::default());
+    let (mut tone, mut fx, mut gate) = (Timbre::new(), Effects::new(), Gate::default());
     let (mut pads, mut pbuf): (Option<App>, _) = (None, [0f32; HOP]);
     let (mut mic, mut out, mut refr, mut app): (Option<Mic>, Option<Out>, Option<Reference>, Option<App>) = (None, None, None, None);
     let (mut abuf, mut load) = ([0f32; HOP], 0f32);
@@ -868,12 +889,14 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                 if ui { setf(&s.mic_level, rms(f)) }
                 if let Some(r) = refr.as_mut().filter(|r| !r.bad) { if r.drain().is_err() { die(&c.refr.dead, &mut r.bad) } }
                 let late = echo.process(f, t, refr.as_mut().filter(|r| !r.bad).map(|r| &mut r.e), s.echo.load(Relaxed) != 0);
-                if voice.process(f, &raw, late, s.enabled.load(Relaxed) != 0, getf(&s.intensity), s.voice_gain(), (s.effect.load(Relaxed), getf(&s.effect_amount)), take.as_deref_mut()) {
+                if voice.process(f, &raw, late, s.enabled.load(Relaxed) != 0, getf(&s.intensity), take.as_deref_mut()) {
                     c.take_done.swap(take.take());
                     c.notify.set();
                 }
                 #[cfg(test)]
                 tests::live(f);
+                let (p, eq) = s.tone();
+                tone.process(f, p, eq);
                 fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
                 // O filtro continua rodando no mudo, para a volta sair limpa.
                 let duck = gate.process(f, s.muted.load(Relaxed) != 0, s.duck.load(Relaxed) != 0);
@@ -1426,7 +1449,7 @@ mod tests {
     #[test]
     fn gravacao_alinhada_e_sem_afetar_a_call() {
         // Filtro desligado: a call recebe a entrada atrasada, amostra por amostra, antes, durante e depois.
-        for (late, intensity, gain) in [(0usize, 0f32, 1f32), (815, 0., 1.), (815, 0.7, 1.), (815, 0., 0.5)] {
+        for (late, intensity) in [(0usize, 0f32), (815, 0.), (815, 0.7)] {
             let (mut v, mut d) = (Voice::new(), Delay::new());
             let mut t: Option<Take> = None;
             let mut done = None;
@@ -1436,7 +1459,7 @@ mod tests {
                 let mut f = d.read(late);
                 if k == 250 { t = Some(Take::new()) }
                 let mut full = false;
-                let n = crate::dsp::mix::aloc::conta(|| full = v.process(&mut f, &mic, late, false, intensity, gain, (0, 0.), t.as_mut()));
+                let n = crate::dsp::mix::aloc::conta(|| full = v.process(&mut f, &mic, late, false, intensity, t.as_mut()));
                 if k == 800 || k == 100 { println!("   alocações no quadro {k}: {n}") }
                 if full { done = t.take().map(|t| (t, k)) }
                 for i in 0..HOP {
@@ -1446,31 +1469,52 @@ mod tests {
             }
             let (t, k) = done.expect("não encheu");
             assert_eq!(t.n, TEST_SECS * 48_000);
-            let base = (k + 1) * 480 - t.n as i64 - (1440 + MIX_LATENCY + late) as i64;
+            let base = (k + 1) * 480 - t.n as i64 - (1440 + late) as i64;
             for i in 0..t.n { assert!((t.raw[i] - synth(base + i as i64)).abs() < 1e-5) }
             let dif = rms(&t.raw.iter().zip(&t.filt).map(|(a, b)| a - b).collect::<Vec<_>>());
             let l = lag(&t.raw[..100_000], &t.filt[..100_000], 40);
             println!("atraso do eco {late}, intensidade {intensity}: diferença {dif:.5}, desalinhamento {l}");
             assert_eq!(l, 0);
-            assert_eq!(dif < 1e-5, intensity == 0. && gain == 1.);
-            // Só volume: o filtrado é o original vezes o ganho (baixar o volume não muda mais nada).
-            if intensity == 0. { for i in 4800..t.n { assert!((t.filt[i] - gain * t.raw[i]).abs() < 1e-4, "i={i}") } }
+            assert_eq!(dif < 1e-5, intensity == 0.);
         }
     }
     #[test]
     fn roteiro_com_fades_pausa_e_parada() {
         let take = || { let mut t = Take::new(); while !t.push(&[0.5; HOP], &[0.25; HOP]) {} Box::new(t) };
-        let mut s = Script { take: take(), k: 0, halt: false, over: false };
+        let mut s = Script { take: take(), k: 0, halt: false, over: false, again: false, finish: None };
         let (mut y, mut b) = (vec![], [0f32; HOP]);
         while !s.over { s.next(&mut b, false); y.extend(b.map(|v| v / PLAY_GAIN)) }
         assert_eq!(y.len(), (1200 + PAUSE as usize) * HOP);
         assert!((y[HOP * 300] - 0.5).abs() < 1e-6 && (y[HOP * 900] - 0.25).abs() < 1e-6 && y[HOP * 620] == 0.);
         assert!(y.windows(2).all(|w| (w[1] - w[0]).abs() < 0.0015) && y[y.len() - 1].abs() < 1e-6);
-        let mut s = Script { take: take(), k: 100, halt: false, over: false };
+        let mut s = Script { take: take(), k: 100, halt: false, over: false, again: false, finish: None };
         s.next(&mut b, true);
         assert!(b[HOP - 1].abs() < 1e-9 && b[0] > 0.);
         s.next(&mut b, true);
         assert!(s.over && b.iter().all(|v| *v == 0.));
+    }
+    /// Comparar timbres: só o filtrado, repetindo, e a troca vale no meio da gravação que já está tocando.
+    #[test]
+    fn comparar_repete_e_troca_ao_vivo() {
+        let s: &'static Shared = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+        let mut t = Take::new();
+        let mut k = 0;
+        while !t.push(&[0.5; HOP], &std::array::from_fn(|i| synth(k * 480 + i as i64) * 0.5)) { k += 1 }
+        let mut p = Script::new(Box::new(t), true, s);
+        let volta = |p: &mut Script| { let mut y = vec![]; let mut b = [0f32; HOP]; for _ in 0..600 + PAUSE { p.next(&mut b, false); y.extend(b.map(|v| v / PLAY_GAIN)) } y };
+        let (a, b) = (volta(&mut p), volta(&mut p));
+        assert!(a.iter().all(|v| v.abs() < 0.45) && !p.over, "o original não entra");
+        let dif = |a: &[f32], b: &[f32]| rms(&a.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>()[48_000..240_000]) / rms(&a[48_000..240_000]);
+        assert!(dif(&a, &b) < 0.01, "volta igual: {}", dif(&a, &b));
+        s.tone.store(3, Relaxed);
+        for (a, v) in s.tone_eq.iter().zip(crate::dsp::timbre::PRESETS[3].eq) { setf(a, v) }
+        let c = volta(&mut p);
+        println!("diferença entre voltas {:.4}, com Locutor {:.3}", dif(&a, &b), dif(&a, &c));
+        assert!(dif(&a, &c) > 0.1);
+        let mut f = [0f32; HOP];
+        for _ in 0..100 { p.next(&mut f, false) }
+        p.next(&mut f, true); p.next(&mut f, true);
+        assert!(p.over && f.iter().all(|v| *v == 0.), "parar vale na hora");
     }
     #[test]
     fn maquina_de_estados_sem_dispositivo() {
@@ -1587,6 +1631,38 @@ mod tests {
             assert!(t.elapsed() < Duration::from_millis(500) && s.test_state.load(Relaxed) == 0);
             *SYNTH.lock().unwrap() = None;
         }
+    }
+
+    /// Comparar timbres no motor inteiro, sempre com saídas nulas: nada vai para o cabo nem para o alto-falante.
+    #[test]
+    #[ignore = "abre o microfone real"]
+    fn hw_comparar_timbres() {
+        let _g = ONE.lock();
+        let ms = |n| std::thread::sleep(Duration::from_millis(n));
+        let tone = |s: &Shared, i: usize| { s.tone.store(i as u32, Relaxed); for (a, v) in s.tone_eq.iter().zip(crate::dsp::timbre::PRESETS[i].eq) { setf(a, v) } };
+        let s = setup(true, true, false);
+        *SYNTH.lock().unwrap() = Some((0, vec![]));
+        let e = Engine::start(s);
+        wait(s, Status::Running);
+        s.enabled.store(0, Relaxed);
+        ms(1500);
+        s.glitches.store(0, Relaxed);
+        s.test_loop.store(1, Relaxed);
+        s.test_start.fetch_add(1, Relaxed);
+        until(s, 1, 2);
+        PLAYED.lock().unwrap().clear();
+        until(s, 3, 9); // direto da gravação: o original não toca
+        // Passa de uma volta inteira, trocando a cada segundo.
+        for k in 0..9 { tone(s, k % 5); ms(1000); assert_eq!(s.test_state.load(Relaxed), 3, "repete sem parar"); }
+        s.test_stop.fetch_add(1, Relaxed);
+        println!("parar: {:?}", until(s, 0, 1));
+        let y = std::mem::take(&mut *PLAYED.lock().unwrap());
+        let step = y.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max) / PLAY_GAIN;
+        println!("tocou {:.1} s, maior degrau {step:.3}, glitches {}", y.len() as f32 / 48_000., s.glitches.load(Relaxed));
+        assert!(y.len() > 48_000 * 8 && s.glitches.load(Relaxed) == 0);
+        report("timbres", s);
+        drop(e);
+        *SYNTH.lock().unwrap() = None;
     }
 
     fn count() -> (u32, usize) {

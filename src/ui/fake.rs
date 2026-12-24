@@ -1,5 +1,5 @@
 //! Dados de mentira para desenvolver e fotografar a janela: NITIDO_FAKE=<cenario>. Nao toca na config nem no motor.
-//! Cenarios: 1, cabo-original, off, app, app-cable, browser, cable, blocked, nomic, mute, stopped, comm, silent, silent-cable, teste1 a teste4 (etapa parada), teste1-cable, sons, sons-toca, mudo, efeito. NITIDO_TAB=0 a 4. NITIDO_THEME=light|dark, NITIDO_ZOOM=1.5.
+//! Cenarios: 1, cabo-original, off, app, app-cable, browser, cable, blocked, nomic, mute, stopped, comm, silent, silent-cable, teste1 a teste4 (etapa parada), teste1-cable, sons, sons-toca, mudo, efeito. NITIDO_TAB=0 a 5. NITIDO_THEME=light|dark, NITIDO_ZOOM=1.5.
 use super::state::Lists;
 use crate::{config::Config, platform::*, shared::{setf, Shared, Status}};
 use crate::sons::{Board, Pad, PHOTO};
@@ -16,7 +16,7 @@ impl Fake {
         // salvar em modo de mentira vai para uma pasta temporaria
         std::env::set_var("APPDATA", std::env::temp_dir().join("nitido-fake"));
         let br = self.is("browser"); let app = self.0.starts_with("app");
-        Config { voice_volume: if app { 2.5 } else { 1.0 }, effect: "robo".into(), effect_on: self.is("efeito") || self.is("sons-toca"), enabled: !self.is("off"), app_audio: app || br, app_exe: (app || br).then(|| if br { "chrome.exe" } else { "Spotify.exe" }.into()), ..Default::default() }
+        Config { tone: if self.is("timbre") || self.testing() { "locutor" } else { "natural" }.into(), tone_low: if self.is("timbre") { 7.5 } else if self.testing() { 5.0 } else { 0.0 }, tone_clear: if self.is("timbre") || self.testing() { 3.0 } else { 0.0 }, tone_air: if self.is("timbre") || self.testing() { 4.0 } else { 0.0 }, voice_volume: if app { 2.5 } else { 1.0 }, effect: "robo".into(), effect_on: self.is("efeito") || self.is("sons-toca"), enabled: !self.is("off"), app_audio: app || br, app_exe: (app || br).then(|| if br { "chrome.exe" } else { "Spotify.exe" }.into()), ..Default::default() }
     }
     pub fn board(&self) -> Board {
         if !self.0.starts_with("sons") { return Board::default(); }

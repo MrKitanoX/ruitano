@@ -98,6 +98,7 @@ impl App {
         if self.m.save_failed() && self.tab != Tab::Voice { hint(ui, p, "Não consegui salvar suas mudanças. Vou tentar de novo."); }
         match self.tab {
             Tab::Voice => {}
+            Tab::Tone => return self.tone_tab(ui, p, hero),
             Tab::Effects => return self.effects_tab(ui, p, hero),
             Tab::Cast => return self.cast_tab(ui, p, hero, &lists),
             Tab::Keys => return self.keys_tab(ui, p, hero),
@@ -125,7 +126,7 @@ impl App {
         text(ui, match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 101.. => "Mais alta e mais clara, sem estourar.", _ => "Dois cliques na barra voltam para 100%." }, theme::body(12.5), p.text2, 1);
         ui.add_space(12.0);
         line(ui, p);
-        self.voice_ui(ui, p);
+        self.voice_ui(ui, p, false);
         line(ui, p);
 
         ui.add_space(11.0);

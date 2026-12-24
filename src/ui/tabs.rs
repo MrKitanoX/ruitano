@@ -5,8 +5,8 @@ use egui::{pos2, vec2, Align2, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, 
 use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tab { Voice, Effects, Cast, Keys, About }
-pub const TABS: [(Tab, &str); 5] = [(Tab::Voice, "Voz"), (Tab::Effects, "Efeitos"), (Tab::Cast, "Transmitir"), (Tab::Keys, "Atalhos"), (Tab::About, "Sobre")];
+pub enum Tab { Voice, Tone, Effects, Cast, Keys, About }
+pub const TABS: [(Tab, &str); 6] = [(Tab::Voice, "Voz"), (Tab::Tone, "Timbre"), (Tab::Effects, "Efeitos"), (Tab::Cast, "Transmitir"), (Tab::Keys, "Atalhos"), (Tab::About, "Sobre")];
 pub const BAR: f32 = 40.0;
 /// Espaco entre os cartoes das grades, que tem tres colunas.
 pub const GAP: f32 = 8.0;
@@ -112,7 +112,7 @@ impl App {
             self.key_row(ui, p, super::pads::Slot::Effect(cur), &format!("Tecla de {}", EFFECTS[cur].1));
         } else { ui.add_space(4.0); }
         line(ui, p);
-        self.voice_ui(ui, p);
+        self.voice_ui(ui, p, false);
         line(ui, p);
         ui.add_space(12.0);
         text(ui, "O efeito entra depois do filtro de ruído e só muda a sua voz. Os sons e os aplicativos que você transmite passam sem ele.", theme::body(12.5), p.text2, 3);

@@ -60,15 +60,18 @@ pub enum Scale {
     Linear(f32),
     /// Volume da voz: cada dobro ocupa o mesmo espaco (sobra ajuste fino perto de 100%), com encaixe e marca em 100%.
     Gain(f32, f32),
+    /// de -max a +max, em dB, de meio em meio; o zero fica no meio
+    Db(f32),
 }
 impl Scale {
-    fn ends(self) -> (f32, f32) { match self { Self::Linear(b) => (0.0, b), Self::Gain(a, b) => (a, b) } }
-    pub fn pos(self, v: f32) -> f32 { match self { Self::Linear(b) => v / b, Self::Gain(a, b) => (v / a).ln() / (b / a).ln() }.clamp(0.0, 1.0) }
+    fn ends(self) -> (f32, f32) { match self { Self::Linear(b) => (0.0, b), Self::Gain(a, b) => (a, b), Self::Db(m) => (-m, m) } }
+    pub fn pos(self, v: f32) -> f32 { match self { Self::Linear(b) => v / b, Self::Gain(a, b) => (v / a).ln() / (b / a).ln(), Self::Db(m) => (v / m + 1.0) / 2.0 }.clamp(0.0, 1.0) }
     /// Valor para a posicao do mouse, ja arredondado para o que a tela mostra.
     pub fn value(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear(b) => (t * b * 100.0).round() / 100.0,
+            Self::Db(m) => { let v = ((t * 2.0 - 1.0) * m * 2.0).round() / 2.0; if v.abs() < 0.6 { 0.0 } else { v } }
             Self::Gain(a, b) => {
                 let v = a * (b / a).powf(t) * 100.0;
                 let v = if v > 120.0 { (v / 5.0).round() * 5.0 } else { v.round() } / 100.0;
@@ -88,7 +91,7 @@ pub fn slider(ui: &mut Ui, p: &Pal, id: &str, v: &mut f32, scale: Scale, active:
     if let Some(m) = r.interact_pointer_pos() { if r.dragged() || r.clicked() || r.is_pointer_button_down_on() {
         *v = scale.value((m.x - x0) / (x1 - x0));
     } }
-    if matches!(scale, Scale::Gain(..)) && r.double_clicked() { *v = 1.0; }
+    if r.double_clicked() { match scale { Scale::Gain(..) => *v = 1.0, Scale::Db(_) => *v = 0.0, Scale::Linear(_) => {} } }
     if r.has_focus() {
         ui.memory_mut(|m| m.set_focus_lock_filter(r.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
         let d = ui.input(|i| {
@@ -96,19 +99,23 @@ pub fn slider(ui: &mut Ui, p: &Pal, id: &str, v: &mut f32, scale: Scale, active:
             if i.key_pressed(Key::Home) { -1e3 } else if i.key_pressed(Key::End) { 1e3 }
             else { n(Key::ArrowRight) - n(Key::ArrowLeft) + 10.0 * (n(Key::PageUp) - n(Key::PageDown)) }
         });
-        if d != 0.0 { *v = ((*v * 100.0).round() + d).clamp(scale.ends().0 * 100.0, scale.ends().1 * 100.0) / 100.0; }
+        if let Scale::Db(m) = scale { if d != 0.0 { *v = (*v + d * if d.abs() < 10.0 { 0.5 } else { 0.3 }).clamp(-m, m); } }
+        else if d != 0.0 { *v = ((*v * 100.0).round() + d).clamp(scale.ends().0 * 100.0, scale.ends().1 * 100.0) / 100.0; }
     }
     let y = rect.center().y;
     let x = x0 + (x1 - x0) * scale.pos(*v);
     let (full, rest) = if active { (p.on, p.field_line) } else { (p.field_line, p.field_line) };
     let pt = ui.painter();
-    if let Scale::Gain(..) = scale {
-        // onde fica o 100%
-        let m = (x0 + (x1 - x0) * scale.pos(1.0)).round();
+    let mid = match scale { Scale::Gain(..) => Some(1.0), Scale::Db(_) => Some(0.0), Scale::Linear(_) => None };
+    if let Some(m) = mid {
+        // onde fica o 100%, ou o zero
+        let m = (x0 + (x1 - x0) * scale.pos(m)).round();
         pt.rect_filled(Rect::from_min_max(pos2(m - 1.0, y - 7.0), pos2(m + 1.0, y + 7.0)), 1.0, rest);
     }
     pt.rect_filled(Rect::from_min_max(pos2(rect.left(), y - 1.0), pos2(rect.right(), y + 1.0)), 1.0, rest);
-    pt.rect_filled(Rect::from_min_max(pos2(rect.left(), y - 3.0), pos2(x, y + 3.0)), 3.0, full);
+    // com zero no meio, a barra cheia sai dele para o lado escolhido
+    let from = if let Scale::Db(_) = scale { x0 + (x1 - x0) * 0.5 } else { rect.left() };
+    pt.rect_filled(Rect::from_min_max(pos2(from.min(x), y - 3.0), pos2(from.max(x), y + 3.0)), 3.0, full);
     let big = if r.hovered() || r.dragged() { 1.0 } else { 0.0 };
     let knob = Rect::from_center_size(pos2(x, y), vec2(12.0 + big, 24.0 + big));
     pt.rect_filled(knob.expand(3.0), 9.0, p.bg); // respiro em volta do cursor
@@ -212,5 +219,7 @@ mod tests {
         assert_eq!((s.value(s.pos(1.06)), s.value(s.pos(0.94))), (1.06, 0.94));
         assert_eq!(s.value(s.pos(2.52)), 2.5);
         assert_eq!(Scale::Linear(2.0).value(0.5), 1.0);
+        let s = Scale::Db(12.0);
+        assert_eq!((s.value(0.0), s.value(0.5), s.value(1.0), s.value(s.pos(3.5)), s.value(s.pos(0.4))), (-12.0, 0.0, 12.0, 3.5, 0.0));
     }
 }
