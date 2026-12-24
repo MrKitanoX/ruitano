@@ -31,6 +31,14 @@ use windows::Win32::System::Threading::*;
 /// inteiro (quando as fases dos dois relógios se cruzam) mais 2 ms de irregularidade do sistema.
 /// Medido: com 960 faltava áudio uma vez a cada cruzamento.
 const OUT_FIFO: usize = 1080;
+/// Saída da call, onde cada ms conta (`Pace`): atraso alvo da fila mais a idade do último bloco. Um quadro (480),
+/// o interpolador (17), outro quadro (a posição casual entre os dois relógios) e 3 ms de irregularidade, menos o
+/// que a saída pode esperar pelo microfone depois de pedir.
+const CALL_FIFO: i64 = 1121;
+/// Quanto a saída espera, no máximo, pelo bloco do microfone que está para chegar (6 ms), e quanto sobra do
+/// período para escrever com folga (4 ms).
+const PATIENCE: i64 = 288;
+const WRITE_ROOM: i64 = 192;
 /// O som do app chega em blocos irregulares e não precisa de latência mínima.
 const APP_FIFO: usize = 1440;
 const TICK: u32 = 250;
@@ -406,13 +414,36 @@ impl Drop for Reference {
 // ---------------------------------------------------------------- saída e som do app
 
 pub(super) enum Sink { Wasapi { client: IAudioClient, render: IAudioRenderClient, ch: usize, target: u32 }, Null { t0: i64, done: i64 } }
-pub(super) struct Out { pub sink: Sink, pub ev: Ev, pub fifo: DriftFifo, id: String, primed: bool, bad: bool, #[cfg(test)] t_end: i64 }
+pub(super) struct Out { pub sink: Sink, pub ev: Ev, pub fifo: DriftFifo, id: String, primed: bool, bad: bool, pace: Option<Pace>, #[cfg(test)] t_end: i64 }
+/// Ritmo da saída da call. O comum é guardar dois períodos prontos (20 ms); aqui só um, escrito logo depois que o
+/// Windows consome o anterior. Se o quadro do microfone ainda não chegou, espera por ele em vez de guardar reserva.
+struct Pace { period: i64, target: u32, wait: i64, /** instante em que a saída pediu o quadro atual */ grid: i64, pushed: i64, pending: bool, timer: Ev, /** períodos perdidos há pouco */ missed: u32, missed_at: i64 }
+impl Pace {
+    fn new(period: i64) -> Result<Self> {
+        // Período diferente do nosso quadro: a escrita não cai em toda volta e precisa de um período a mais pronto.
+        let target = if period == HOP as i64 { HOP as i64 } else { period + HOP as i64 } as u32;
+        Ok(Self { period, target, wait: (period - WRITE_ROOM).clamp(0, PATIENCE), grid: 0, pushed: 0, pending: false, timer: timer()?, missed: 0, missed_at: 0 })
+    }
+    fn fifo(&self) -> usize { (CALL_FIFO - self.wait) as usize }
+    /// A saída pediu um quadro e a thread acordou em `now`: estima a hora certa do pedido, sem o atraso de acordar.
+    /// `true` se um período inteiro passou sem escrita: faltou som.
+    fn ask(&mut self, now: i64) -> bool {
+        let e = now - (self.grid + self.period);
+        self.pending = true;
+        self.grid = if self.period != HOP as i64 || e < 0 || e > self.period / 2 { now } else { now - e + e / 32 };
+        e > self.period - 24 && e < 10 * self.period
+    }
+    /// Duas faltas em um minuto: este PC precisa de mais um período guardado.
+    fn miss(&mut self, now: i64) -> bool {
+        if now - self.missed_at > 60 * crate::SR as i64 { self.missed = 0 }
+        (self.missed, self.missed_at) = (self.missed + 1, now);
+        self.missed >= 2 && self.target == HOP as u32
+    }
+}
+fn timer() -> Result<Ev> { unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).map(Ev) } }
 impl Out {
     pub fn null() -> Result<Self> {
-        unsafe {
-            let t = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?;
-            Ok(Self { sink: Sink::Null { t0: 0, done: 0 }, ev: Ev(t), fifo: DriftFifo::new(OUT_FIFO), id: "null".into(), primed: false, bad: false, #[cfg(test)] t_end: 0 })
-        }
+        Ok(Self { sink: Sink::Null { t0: 0, done: 0 }, ev: timer()?, fifo: DriftFifo::new(OUT_FIFO), id: "null".into(), primed: false, bad: false, pace: None, #[cfg(test)] t_end: 0 })
     }
     /// `private`: a saída do microfone virtual, que nenhuma captura de som do PC pode ouvir.
     pub fn open(en: &IMMDeviceEnumerator, id: &str, private: bool) -> Result<Self> {
@@ -428,7 +459,73 @@ impl Out {
             let mut period = 0i64;
             client.GetDevicePeriod(Some(&mut period), None)?;
             let target = (2 * (period as u32 * 3 / 625)).max(2 * HOP as u32).min(client.GetBufferSize()?);
-            Ok(Self { sink: Sink::Wasapi { render: client.GetService()?, client, ch, target }, ev, fifo: DriftFifo::new(OUT_FIFO), id: id.into(), primed: false, bad: false, #[cfg(test)] t_end: 0 })
+            Ok(Self { sink: Sink::Wasapi { render: client.GetService()?, client, ch, target }, ev, fifo: DriftFifo::new(OUT_FIFO), id: id.into(), primed: false, bad: false, pace: None, #[cfg(test)] t_end: 0 })
+        }
+    }
+    /// A saída da call: o menor atraso que o dispositivo aguenta. Sem o temporizador, fica no modo comum.
+    fn fast(mut self) -> Self {
+        let mut period = 0i64;
+        if let Sink::Wasapi { client, .. } = &self.sink { let _ = unsafe { client.GetDevicePeriod(Some(&mut period), None) }; }
+        self.pace = Pace::new(if period > 0 { period * 3 / 625 } else { HOP as i64 }).ok();
+        if let Some(p) = &self.pace { self.fifo = DriftFifo::new(p.fifo()) }
+        self
+    }
+    /// Quadro novo da voz.
+    fn push(&mut self, f: &[f32; HOP]) {
+        self.fifo.push(f);
+        if let Some(p) = &mut self.pace { p.pushed = now_samples() }
+    }
+    /// Um quadro (ou silêncio) para o dispositivo.
+    fn write(sink: &mut Sink, b: Option<&[f32; HOP]>) -> Result<()> {
+        match sink {
+            Sink::Null { done, .. } => *done += 1,
+            Sink::Wasapi { render, ch, .. } => unsafe {
+                let p = render.GetBuffer(HOP as u32)? as *mut f32;
+                if let Some(b) = b { for (o, v) in std::slice::from_raw_parts_mut(p, HOP * *ch).chunks_exact_mut(*ch).zip(b) { o.fill(*v) } }
+                render.ReleaseBuffer(HOP as u32, if b.is_some() { 0 } else { AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 })?;
+            },
+        }
+        Ok(())
+    }
+    fn paced(&mut self) -> Result<u32> {
+        let mut g = 0;
+        let Self { sink, fifo, primed, pace: Some(p), .. } = self else { return Ok(0) };
+        loop {
+            let now = now_samples();
+            let owed = match sink {
+                Sink::Null { t0, done } => {
+                    let due = (now - *t0) / HOP as i64;
+                    if due - *done > 10 { *done = due - 1 } // depois de uma suspensão não corre atrás do prejuízo
+                    due > *done
+                }
+                Sink::Wasapi { client, .. } => {
+                    let pad = unsafe { client.GetCurrentPadding()? };
+                    #[cfg(test)]
+                    if !p.pending { tests::PADS.lock().unwrap().push(pad) }
+                    pad + HOP as u32 <= p.target
+                }
+            };
+            if !owed { return Ok(g) }
+            if !p.pending && p.ask(now) && *primed && p.period == HOP as i64 && p.target == HOP as u32 && matches!(sink, Sink::Wasapi { .. }) {
+                g += 1;
+                if p.miss(now) { p.target += p.period as u32; Self::write(sink, None)?; }
+            }
+            let age = (p.grid - p.pushed) as isize;
+            let left = p.grid + p.wait - now;
+            if !fifo.ready(age) && left > 0 {
+                unsafe { SetWaitableTimer(p.timer.0, &-(left * 625 / 3), 0, None, None, false)? };
+                return Ok(g);
+            }
+            let mut b = [0f32; HOP];
+            #[cfg(test)]
+            if *primed { let a = fifo.available(); tests::STATS.pull(a, now - self.t_end + a as i64) }
+            let ok = fifo.pull_at(&mut b, age);
+            g += (*primed && !ok) as u32;
+            *primed = ok;
+            #[cfg(test)]
+            if tests::SINK.lock().unwrap().is_some() { b.fill(0.) }
+            Self::write(sink, Some(&b))?;
+            p.pending = false;
         }
     }
     pub fn start(&mut self) -> Result<()> {
@@ -473,6 +570,7 @@ impl Out {
     }
     /// Alimenta a saída pela fila. Devolve quantas vezes faltou áudio.
     pub fn service(&mut self) -> Result<u32> {
+        if self.pace.is_some() { return self.paced() }
         let (fifo, primed, mut g) = (&mut self.fifo, &mut self.primed, 0);
         #[cfg(test)]
         let t_end = self.t_end;
@@ -749,10 +847,14 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
         c.pads.poll(&mut pads);
         c.take.poll(&mut take);
 
-        let mut h = [c.wake_audio.0; 3];
+        let mut h = [c.wake_audio.0; 4];
         let mut n = 1;
         if let Some(m) = mic.as_ref().filter(|m| !m.bad) { h[n] = m.ev.0; n += 1 }
-        if let Some(o) = out.as_ref().filter(|o| !o.bad) { h[n] = o.ev.0; n += 1 }
+        if let Some(o) = out.as_ref().filter(|o| !o.bad) {
+            h[n] = o.ev.0;
+            n += 1;
+            if let Some(p) = o.pace.as_ref().filter(|p| p.pending) { h[n] = p.timer.0; n += 1 }
+        }
         let w = unsafe { WaitForMultipleObjects(&h[..n], false, if n > 1 { 200 } else { INFINITE }) };
         if w == WAIT_FAILED { std::thread::sleep(Duration::from_millis(5)) } // nunca girar em falso nesta prioridade
 
@@ -794,7 +896,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                 #[cfg(test)]
                 tests::mixed(f);
                 if let Some(o) = &mut out {
-                    o.fifo.push(f);
+                    o.push(f);
                     #[cfg(test)]
                     { o.t_end = t + HOP as i64 }
                 }
@@ -965,7 +1067,7 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
         }
         let want_out = cable.filter(|_| mic.is_some()).map(String::from);
         if want_out != out && (want_out.is_none() || ro.due()) {
-            let opened = match (&want_out, en) { (Some(_), _) if null => Some(Out::null()), (Some(id), Some(en)) => Some(Out::open(en, id, true)), _ => None };
+            let opened = match (&want_out, en) { (Some(_), _) if null => Some(Out::null().map(Out::fast)), (Some(id), Some(en)) => Some(Out::open(en, id, true).map(Out::fast)), _ => None };
             match opened {
                 Some(Ok(o)) => { out = Some(o.id.clone()); out_err = false; ro.ok(); c.out.post(Some(o)); posted = true }
                 Some(Err(e)) => { out_err = true; ro.refused(e.code()); if out.take().is_some() { c.out.post(None); posted = true } }
@@ -1131,11 +1233,34 @@ mod tests {
             println!("   buffer da saída: {} voltas, vazio em {}, menos de 480 em {}", p.len(), p.iter().filter(|v| **v == 0).count(), p.iter().filter(|v| **v < 480).count());
             p.sort();
             println!("   mín {} p1 {} p50 {}", p[0], p[p.len() / 100], p[p.len() / 2]);
-            assert!(p[0] > 0 && s.glitches.load(Relaxed) == 0);
+            assert!(s.glitches.load(Relaxed) == 0);
             stop.store(true, Relaxed);
             for t in th { t.join().unwrap() }
         }
         drop(e);
+        *SINK.lock().unwrap() = None;
+    }
+
+    /// Atraso e faltas na saída real (muda), abrindo de novo a cada vez para cair em posições diferentes dos relógios.
+    #[test]
+    #[ignore = "usa o microfone real e uma saída real, muda"]
+    fn hw_atraso() {
+        let _g = ONE.lock();
+        let longo = std::env::var("NITIDO_SECS").ok().and_then(|v| v.parse().ok());
+        *SINK.lock().unwrap() = Some(other_output());
+        for k in 0..if longo.is_some() { 1 } else { 5 } {
+            let s = setup(false, true, false);
+            let e = Engine::start(s);
+            wait(s, Status::Running);
+            std::thread::sleep(Duration::from_secs(1));
+            s.glitches.store(0, Relaxed);
+            STATS.ms.lock().unwrap().clear(); STATS.q.lock().unwrap().clear(); PADS.lock().unwrap().clear();
+            std::thread::sleep(Duration::from_secs(longo.unwrap_or(4)));
+            report(&format!("abertura {k}"), s);
+            let p = std::mem::take(&mut *PADS.lock().unwrap());
+            println!("   ainda no buffer quando a saída pede: {:.1} ms", p.iter().sum::<u32>() as f32 / p.len() as f32 / 48.);
+            drop(e);
+        }
         *SINK.lock().unwrap() = None;
     }
 
@@ -1301,7 +1426,7 @@ mod tests {
     #[test]
     fn gravacao_alinhada_e_sem_afetar_a_call() {
         // Filtro desligado: a call recebe a entrada atrasada, amostra por amostra, antes, durante e depois.
-        for (late, intensity, gain) in [(0usize, 0f32, 1f32), (815, 0., 1.), (815, 0.7, 1.), (815, 0., 1.5)] {
+        for (late, intensity, gain) in [(0usize, 0f32, 1f32), (815, 0., 1.), (815, 0.7, 1.), (815, 0., 0.5)] {
             let (mut v, mut d) = (Voice::new(), Delay::new());
             let mut t: Option<Take> = None;
             let mut done = None;
@@ -1328,7 +1453,7 @@ mod tests {
             println!("atraso do eco {late}, intensidade {intensity}: diferença {dif:.5}, desalinhamento {l}");
             assert_eq!(l, 0);
             assert_eq!(dif < 1e-5, intensity == 0. && gain == 1.);
-            // Só volume: o filtrado é o original vezes o ganho (os picos deste sinal não chegam ao limite).
+            // Só volume: o filtrado é o original vezes o ganho (baixar o volume não muda mais nada).
             if intensity == 0. { for i in 4800..t.n { assert!((t.filt[i] - gain * t.raw[i]).abs() < 1e-4, "i={i}") } }
         }
     }

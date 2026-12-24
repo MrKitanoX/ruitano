@@ -53,48 +53,100 @@ impl Gate {
     }
 }
 
-/// Volume da voz pedido pelo usuario. Acima de 1, uma etapa lenta segura as silabas fortes antes do
-/// limitador: ele, rapido, sozinho mexeria no ganho a cada ciclo da voz (aspereza). A etapa lenta nunca
-/// desce abaixo do volume original: aumentar nunca deixa trecho nenhum mais baixo que em 1.
-/// Em 1 a voz passa intacta, bit a bit.
+/// Clareza da voz aumentada: menos ronco e abafado, mais consoante. `k` 0 = nada (bit a bit), 1 = tudo. Sem atraso.
+struct Clear { #[cfg(test)] off: bool, k: f32, rumble: f32, mud: Band, bite: Band }
+/// Passa-faixa de 2a ordem com ganho 1 no centro (RBJ).
+struct Band { b: f32, a1: f32, a2: f32, x: [f32; 2], y: [f32; 2] }
+impl Band {
+    fn new(hz: f32, q: f32) -> Self {
+        let (s, c) = (std::f32::consts::TAU * hz / 48_000.).sin_cos();
+        let al = s / (2. * q);
+        Self { b: al / (1. + al), a1: -2. * c / (1. + al), a2: (1. - al) / (1. + al), x: [0.; 2], y: [0.; 2] }
+    }
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b * (x - self.x[1]) - self.a1 * self.y[0] - self.a2 * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+impl Clear {
+    fn new() -> Self { Self { #[cfg(test)] off: false, k: 0., rumble: 0., mud: Band::new(260., 0.8), bite: Band::new(3300., 0.7) } }
+    fn run(&mut self, f: &mut [f32; HOP], goal: f32) {
+        if self.k == 0. && goal == 0. { return; }
+        #[cfg(test)]
+        if self.off { return; }
+        for v in f.iter_mut() {
+            self.k += (goal - self.k) * (1. / 960.); // 20 ms
+            let x = *v;
+            self.rumble += (x - self.rumble) * 0.0065; // 50 Hz
+            // -1,5 dB em 260 Hz e +4 dB em 3,3 kHz
+            *v = x + self.k * (0.58 * self.bite.run(x) - 0.16 * self.mud.run(x) - self.rumble);
+        }
+        if (self.k - goal).abs() < 3e-4 { self.k = goal; if goal == 0. { *self = Self::new(); } }
+    }
+}
+/// Volume da voz pedido pelo usuario. Em 1 a voz passa intacta, bit a bit; abaixo de 1, so abaixa.
 ///
-/// Quem decide o ganho e o nivel aprendido da fala: ate `LOUD` vale o pedido inteiro; dali em diante o ganho
-/// para de subir, em vez de a voz ser amassada contra o teto. Nas pausas o aumento sai, e o ruido nao sobe junto.
-struct Volume { gain: f32, ease: f32, hold: u32, ease_to: f32, step: f32, level: Level, open: f32, wait: u32 }
-/// Fala media mais alta que isto (dBFS) so perde picos: para um microfone ja e alto.
-const LOUD: f32 = -16.;
+/// Acima de 1 o controle diz quao perto de `LOUD` (voz alta de call) a fala fica, seja qual for o microfone: um
+/// ganho fixo deixava baixa a voz de um microfone fraco mesmo no maximo. O pedido em dB e o minimo que se ganha
+/// enquanto couber. Junto, as silabas fracas sobem mais que as fortes e a voz ganha clareza (`Clear`).
+/// Uma etapa lenta segura as silabas fortes antes do limitador: ele, rapido, sozinho mexeria no ganho a cada ciclo
+/// da voz (aspereza). Ela nunca desce abaixo do volume original. Nas pausas o aumento sai, e o ruido nao sobe junto.
+struct Volume { gain: f32, ease: f32, hold: u32, ease_to: f32, step: f32, level: Level, open: f32, wait: u32, /** energia (dB) que sobe na hora e desce em ~60 ms: nao acompanha cada ciclo da voz */ env: f32 }
+/// Onde a fala media (dBFS) fica com o controle no fim.
+const LOUD: f32 = -14.;
+/// Voz que ja chega forte ainda ganha isto (dB) no fim do controle; os picos ficam com a etapa lenta.
+const PUSH: f32 = 4.;
+/// Aumento maximo (dB). Nivel abaixo de `FAINT` pode nem ser voz: o maximo cai ate o que foi pedido.
+const MOST: f32 = 30.;
+const FAINT: f32 = -46.;
+/// Quanto as silabas fracas sobem alem das fortes (dB).
+const LIFT: f32 = 7.;
 /// Onde os picos param (-2,5 dBFS): abaixo do teto, para o limitador so pegar os ataques.
 const EASE_TOP: f32 = 0.75;
 const EASE_HOLD: u32 = 9600; // 200 ms: atravessa o intervalo entre silabas
 const EASE_REL: f32 = 1. / (0.6 * 48_000.);
+/// Quanto do controle esta em uso acima de 1: 0 em 100%, 1 no maximo.
+fn reach(asked: f32) -> f32 { (asked.max(1.).ln() / crate::config::VOICE_MAX.ln()).min(1.) }
 impl Volume {
-    fn new() -> Self { Self { gain: 1., ease: 1., hold: 0, ease_to: 1., step: 0., level: Level::new(), open: 1., wait: 0 } }
-    /// Ganho deste quadro: pedido, menos o que passaria de `LOUD`, menos o aumento nas pausas.
+    fn new() -> Self { Self { gain: 1., ease: 1., hold: 0, ease_to: 1., step: 0., level: Level::new(), open: 1., wait: 0, env: -100. } }
+    /// Ganho deste quadro.
     fn plan(&mut self, x: &[f32; HOP], asked: f32) -> f32 {
         let e = level_db(x);
         let l = self.level.feed(e);
+        self.env = if e > self.env { e } else { self.env + (e - self.env) * 0.15 };
         if asked <= 1. { self.open = 1.; return asked; }
-        let want = ((e - l + 40.) / 8.).clamp(0., 1.);
+        let want = ((e - l + 38.) / 8.).clamp(0., 1.);
         if want >= self.open { self.open = want; self.wait = 30; } // 300 ms: atravessa o espaco entre palavras
         else if self.wait > 0 { self.wait -= 1; }
         else { self.open = (self.open - 0.025).max(want); } // fecha em 0,4 s
-        let db = (20. * asked.log10()).min((LOUD - l).max(0.));
-        if db * self.open >= 20. * asked.log10() { asked } else { 10f32.powf(db * self.open / 20.) }
+        let (t, ask, room) = (reach(asked), 20. * asked.log10(), (LOUD - l).max(0.));
+        let most = (MOST - 2. * (FAINT - l).max(0.)).max(ask);
+        let db = ask.max(room * t).min(room.max(PUSH * t)).min(most);
+        // Silaba fraca: ate LIFT dB a mais; o que ja e quase pausa nao entra.
+        let lift = t * ((l - 3. - self.env) * 0.5).clamp(0., LIFT) * ((self.env - l + 32.) / 8.).clamp(0., 1.);
+        10f32.powf((db * self.open + lift) / 20.)
     }
     #[inline]
     fn run(&mut self, x: f32, goal: f32) -> f32 {
         if self.gain == 1. && goal == 1. && self.ease == 1. { return x; }
-        self.gain += (goal - self.gain) * if goal > self.gain { 1. / 480. } else { 1. / 960. }; // 10 e 20 ms
+        self.gain += (goal - self.gain) * if goal > self.gain { 1. / 480. } else { 1. / 240. }; // 10 e 5 ms
         if self.ease > self.ease_to { self.ease = (self.ease - self.step).max(self.ease_to); }
         else if self.hold > 0 { self.hold -= 1; }
         else { self.ease += (1. - self.ease) * EASE_REL + CRUMB; if self.ease > 0.9999 { self.ease = 1.; } self.ease_to = self.ease; }
         // Volume baixando: a reducao antiga nao pode passar do que o volume novo permite.
-        self.ease = self.ease.max((1. / self.gain).min(1.));
+        // O alvo sobe junto: abaixo do piso a reducao nunca chegaria nele, nunca soltaria, e anularia o aumento todo.
+        let floor = (1. / self.gain).min(1.);
+        self.ease = self.ease.max(floor);
+        self.ease_to = self.ease_to.max(floor);
         x * self.gain * self.ease
     }
     /// O pico do quadro inteiro decide a reducao, que entra em rampa de 5 ms: nada de mexer no ganho a cada ciclo.
     fn peaks(&mut self, x: &[f32; HOP], goal: f32) {
-        let g = self.gain.max(goal);
+        // So o ganho de destino: o resto da silaba fraca anterior dura 5 ms e e do limitador.
+        let g = goal;
         let p = x.iter().fold(0f32, |m, v| m.max(v.abs())) * g;
         if g <= 1. || p <= EASE_TOP { return; }
         let need = (EASE_TOP / p).max(1. / g);
@@ -107,12 +159,12 @@ impl Volume {
 /// Soma o audio do app (SEM filtro) a voz e limita o pico em -1 dBFS sem distorcer.
 /// A voz tem prioridade: se a soma passa do teto, so o app abaixa. A voz so e limitada quando
 /// ela sozinha passa do teto. Abaixo do teto o sinal sai intacto, `MIX_LATENCY` amostras depois.
-pub struct Mixer { vol: Volume, voice: Gain, app: Gain, dv: [f32; MIX_LATENCY], da: [f32; MIX_LATENCY], at: usize, gain: f32, last_app: f32, tail: f32, had_app: bool }
+pub struct Mixer { vol: Volume, clear: Clear, voice: Gain, app: Gain, dv: [f32; MIX_LATENCY], da: [f32; MIX_LATENCY], at: usize, gain: f32, last_app: f32, tail: f32, had_app: bool }
 #[inline]
 fn clean(v: f32) -> f32 { if v.is_finite() { v.clamp(-16., 16.) } else { 0. } }
 impl Mixer {
     pub fn new() -> Self {
-        Self { vol: Volume::new(), voice: Gain::new(0.08), app: Gain::new(0.15), dv: [0.; MIX_LATENCY], da: [0.; MIX_LATENCY], at: 0, gain: 0., last_app: 0., tail: 0., had_app: false }
+        Self { vol: Volume::new(), clear: Clear::new(), voice: Gain::new(0.08), app: Gain::new(0.15), dv: [0.; MIX_LATENCY], da: [0.; MIX_LATENCY], at: 0, gain: 0., last_app: 0., tail: 0., had_app: false }
     }
     /// `app_gain` e linear (0..4) e suavizado. Passar `None` corta o app com um fim de 2 ms;
     /// quando ele volta, o volume sobe do zero. `voice_gain` e linear, so da voz, suavizado (20 ms).
@@ -128,6 +180,8 @@ impl Mixer {
         self.had_app = app.is_some();
         let mut now = *voice;
         for v in &mut now { *v = clean(*v) }
+        let k = reach(loud) * self.vol.open;
+        self.clear.run(&mut now, if k < 0.01 { 0. } else { k });
         let loud = self.vol.plan(&now, loud);
         self.vol.peaks(&now, loud);
         for (i, v) in voice.iter_mut().enumerate() {
@@ -140,7 +194,7 @@ impl Mixer {
                 a += self.tail;
             }
             if let Some(p) = pads { a += clean(p[i]); }
-            let x = self.vol.run(clean(*v), loud);
+            let x = self.vol.run(now[i], loud);
             let need_v = if x.abs() > CEILING { CEILING / x.abs() } else { 1. };
             let vl = x.clamp(-CEILING, CEILING);
             let need_a = if (vl + a).abs() > CEILING { ((CEILING - vl * a.signum()) / a.abs()).clamp(0., 1.) } else { 1. };
@@ -195,6 +249,8 @@ pub struct DriftFifo {
     win: (u32, usize),
     slow: (u32, usize),
     faults: u32,
+    /// `pull_at`: o nivel inclui a idade do ultimo bloco
+    aged: bool,
 }
 fn fade(i: usize) -> f32 { let s = ((i as f32 + 0.5) / FADE as f32 * std::f32::consts::FRAC_PI_2).sin(); s * s }
 #[inline]
@@ -229,7 +285,7 @@ impl DriftFifo {
         Self {
             buf: vec![0.; cap * 2].into(), mask: cap - 1, sinc: table(), w: 0, r: 0, frac: 0., target, extra: 0,
             playing: false, fade_in: false, stall: 0, started: false, err: 0., integ: 0., corr: 0.,
-            tail: [0.; FADE], has_tail: false, win: (0, usize::MAX), slow: (0, usize::MAX), faults: 0,
+            tail: [0.; FADE], has_tail: false, win: (0, usize::MAX), slow: (0, usize::MAX), faults: 0, aged: false,
         }
     }
     fn goal(&self) -> usize { self.target + self.extra }
@@ -274,23 +330,34 @@ impl DriftFifo {
         self.has_tail = false;
     }
     /// `true` = quadro com som de verdade; `false` = silencio (ou o fade que leva a ele).
-    pub fn pull(&mut self, out: &mut [f32; HOP]) -> bool {
+    pub fn pull(&mut self, out: &mut [f32; HOP]) -> bool { self.aged = false; self.take(out, 0) }
+    /// Como `pull`, para quem sabe ha quantas amostras chegou o ultimo bloco (negativo: chegou depois da hora em que
+    /// a saida pediu). O alvo passa a valer para nivel + idade, o atraso de verdade: so pelo nivel, a posicao
+    /// casual entre os blocos do microfone e os da saida somava de 0 a 10 ms.
+    pub fn pull_at(&mut self, out: &mut [f32; HOP], age: isize) -> bool { self.aged = true; self.take(out, age.clamp(-(2 * HOP as isize), 2 * HOP as isize)) }
+    /// Ha som para um `pull_at` agora? Senao, vale esperar o bloco que esta para chegar.
+    pub fn ready(&self, age: isize) -> bool {
+        let (have, goal) = (self.available() as isize, self.goal() as isize);
+        if self.playing { have as usize >= HOP + TAPS / 2 + 2 } else { have + age >= goal && goal - age >= (HOP + TAPS / 2 + 2) as isize }
+    }
+    fn take(&mut self, out: &mut [f32; HOP], age: isize) -> bool {
         if !self.playing {
             self.stall = self.stall.saturating_add(1);
             // Voltou logo: foi entrega irregular, nao pausa da fonte. Pede mais reserva.
-            if self.started && self.stall <= 12 && self.available() >= self.goal() {
+            if self.started && self.stall <= 12 && self.ready(age) {
                 self.extra = (self.extra + HOP / 2).min(MAX_EXTRA);
                 self.started = false;
             }
-            if self.available() < self.goal() { out.fill(0.); self.mix_tail(out); return false; }
+            if !self.ready(age) { out.fill(0.); self.mix_tail(out); return false; }
             // Comeca ja no alvo: o que sobrasse do ultimo bloco (ate 10 ms) levaria um minuto para sair.
-            self.r = self.w.wrapping_sub(self.goal());
+            self.r = self.w.wrapping_sub((self.goal() as isize - age) as usize);
             (self.frac, self.err) = (0., 0.);
             (self.playing, self.fade_in, self.started) = (true, true, true);
             (self.win, self.slow) = ((0, usize::MAX), (0, usize::MAX));
         }
         let level = self.available();
-        self.err += ((level as f64 - self.frac - self.goal() as f64) - self.err) * 0.01;
+        let late = (level as isize + age).max(0) as usize;
+        self.err += ((late as f64 - self.frac - self.goal() as f64) - self.err) * 0.01;
         self.corr = (KP * self.err + self.integ).clamp(-MAX_CORR, MAX_CORR);
         if self.corr.abs() < MAX_CORR { self.integ += KI * self.err; }
         let step = 1. + self.corr;
@@ -304,20 +371,24 @@ impl DriftFifo {
             self.faults += 1;
             return false;
         }
-        self.win = (self.win.0 + 1, self.win.1.min(level));
-        self.slow = (self.slow.0 + 1, self.slow.1.min(level - need));
+        self.win = (self.win.0 + 1, self.win.1.min(late));
+        self.slow = (self.slow.0 + 1, self.slow.1.min(if self.aged { late } else { level - need }));
         if self.win.0 >= 32 {
-            // Sobra mais de 20 ms ha 320 ms: nem a rajada explica. Pula para o alvo com fade cruzado.
-            if self.win.1 > self.goal() + 2 * HOP {
+            // Sobra mais de 20 ms ha 320 ms: nem a rajada explica. Pula para o alvo com fade cruzado. Sabendo a
+            // idade do bloco nao ha rajada na conta, e 5 ms ja sao sobra.
+            let jump = self.win.1.saturating_sub(self.goal()).min(level - need);
+            if jump > if self.aged { HOP / 2 } else { 2 * HOP } {
                 self.keep_tail();
-                self.r = self.r.wrapping_add(self.win.1 - self.goal());
+                self.r = self.r.wrapping_add(jump);
                 (self.err, self.fade_in) = (0., true);
-                self.faults += 1;
+                self.faults += !self.aged as u32;
             }
             self.win = (0, usize::MAX);
         }
         if self.slow.0 >= 3000 {
-            if self.slow.1 > HOP { self.extra = self.extra.saturating_sub(120); }
+            // Com a idade, o minimo diz direto o pior atraso de entrega em 30 s: menos de 2 ms, a reserva sobra.
+            if self.aged { if self.slow.1 + 96 > self.goal() { self.extra = self.extra.saturating_sub(48); } }
+            else if self.slow.1 > HOP { self.extra = self.extra.saturating_sub(120); }
             self.slow = (0, usize::MAX);
         }
         for (i, o) in out.iter_mut().enumerate() {
@@ -439,12 +510,12 @@ mod tests {
         let d = y.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max);
         println!("maior degrau {d:.4} (seno no teto: {:.4})", CEILING as f64 * TAU * 200. / 48000.);
         assert!(d < 0.03);
-        // Baixo: exatamente o ganho pedido. Aumentar nunca deixa mais baixo que o original.
+        // Abaixar e exato. Aumentar da pelo menos o pedido, ou chega perto do teto.
         for (a, g) in [(0.05, 4f32), (0.05, 0.5), (0.8, 2.), (0.8, 4.)] {
             let y = go(&mut Mixer::new(), &sine(200., a, 96_000), &|_| g);
             let p = y[48_000..].iter().fold(0f32, |m, v| m.max(v.abs()));
             println!("pico {a} com volume {g}: {p:.4}");
-            assert!(if a < 0.1 { (p - a as f32 * g).abs() < 1e-3 * g } else { p > 0.74 && p <= CEILING });
+            assert!(if g < 1. { (p - a as f32 * g).abs() < 1e-3 * g } else if a < 0.1 { p > a as f32 * g * 0.95 } else { p > 0.7 && p <= CEILING });
         }
         // Ruido em rajadas a +12 dB, com lixo no meio: nunca passa do teto.
         let mut r = Rng(9);
@@ -481,7 +552,7 @@ mod tests {
     #[test]
     fn volume_nao_sobe_o_ruido() {
         let mut r = Rng(3);
-        for (a, ganho) in [(0.05, 11.9), (0.3, 0.)] {
+        for (a, ganho) in [(0.05, 11.9), (0.3, 2.)] {
             let fala = sine(200., a, 48_000 * 3);
             let mut x = fala.clone();
             x.extend((0..48_000 * 3).map(|_| (r.next() - 0.5) * a as f32 * 0.004));
@@ -493,6 +564,20 @@ mod tests {
             assert!(f >= ganho && p < 0.5 && p > -0.5);
         }
     }
+    /// No maximo, a fala chega ao mesmo volume alto com microfone fraco ou forte; no meio do controle, no meio do caminho.
+    #[test]
+    fn volume_alcanca_microfone_fraco() {
+        // Silabas de 200 ms com pausas, como fala.
+        let fala = |a: f64| -> Vec<f32> { (0..48_000 * 6).map(|i| { let t = i as f64 / 48_000.; let env = (t * 3.5 * TAU / 2.).sin().max(0.); ((1..9).map(|h| (t * 160. * h as f64 * TAU).sin() / h as f64).sum::<f64>() * env * a) as f32 }).collect() };
+        let nivel = |x: &[f32]| { let mut v: Vec<f32> = x[48_000 * 2..].chunks_exact(HOP).map(level_db).collect(); v.sort_by(f32::total_cmp); v[v.len() * 3 / 4] };
+        for a in [0.008, 0.03, 0.12] {
+            let x = fala(a);
+            let run = |g: f32| -> Vec<f32> { let mut m = Mixer::new(); x.chunks_exact(HOP).flat_map(|c| { let mut b: [f32; HOP] = c.try_into().unwrap(); m.process(&mut b, g, None, 0.); b }).collect() };
+            let (n, meio, max) = (nivel(&x), nivel(&run(2.)), nivel(&run(4.)));
+            println!("fala a {n:.1} dBFS: em 200% {meio:.1}, em 400% {max:.1}");
+            assert!((-20. ..-9.).contains(&max) && meio > n + 2. && max > meio);
+        }
+    }
     /// Fala aumentada. Devolve (pico, distorcao em dB, reducao media / p95 / maxima em dB, balanco em dB).
     /// Distorcao: o que sobra depois de descontar um ganho por trecho de 20 ms, que o ouvido le como volume.
     /// Balanco: quanto a reducao muda de um trecho de 50 ms com voz para o seguinte.
@@ -501,6 +586,7 @@ mod tests {
         let mut y = vec![];
         for c in x.chunks_exact(HOP) {
             let mut b: [f32; HOP] = c.try_into().unwrap();
+            m.clear.off = true; // a clareza muda o timbre de proposito
             if com { m.process(&mut b, g, None, 0.) } else { for v in &mut b { *v *= g } m.process(&mut b, 1., None, 0.) }
             y.extend(b);
         }
@@ -538,9 +624,14 @@ mod tests {
         let mut w = hound::WavReader::open(std::env::var("NITIDO_FALA").unwrap()).unwrap();
         let x: Vec<f32> = w.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.).collect();
         let pk = x.iter().fold(0f32, |a, v| a.max(v.abs()));
-        for db in [-12f32, -6., -3.] {
+        for db in [-30f32, -12., -3.] {
             let x: Vec<f32> = x.iter().map(|v| v / pk * 10f32.powf(db / 20.)).collect();
             for g in [1f32, 1.9953, 3.9811] {
+                let nivel = |v: &[f32]| { let mut l: Vec<f32> = v.chunks_exact(HOP).map(level_db).collect(); l.sort_by(f32::total_cmp); (l[l.len() * 4 / 10], l[l.len() * 9 / 10]) };
+                let mut m = Mixer::new();
+                let y: Vec<f32> = x.chunks_exact(HOP).flat_map(|c| { let mut b: [f32; HOP] = c.try_into().unwrap(); m.process(&mut b, g, None, 0.); b }).collect();
+                let (a, b) = (nivel(&x), nivel(&y));
+                println!("   nivel com clareza: trechos fracos {:.1} -> {:.1} dBFS, fortes {:.1} -> {:.1} dBFS", a.0, b.0, a.1, b.1);
                 for com in [false, true] {
                     let (p, d, r, b) = mede(&x, g, com);
                     println!("pico {db} dBFS, volume {:+.0} dB, {}: pico {:.2} dBFS, distorcao {d:.1} dB, reducao media {:.1} p95 {:.1} max {:.1} dB, balanco {b:.2} dB", 20. * g.log10(), if com { "duas etapas" } else { "so limitador" }, 20. * p.log10(), r[0], r[1], r[2]);
@@ -615,6 +706,33 @@ mod tests {
             assert_eq!(q.faults(), 0);
             assert!((m - 1440.).abs() < 60.);
             assert!(worst < 2e-4);
+        }
+    }
+    /// A saida da call: blocos do microfone irregulares, saida em qualquer posicao entre eles, relogios diferentes.
+    #[test]
+    fn atraso_fixo_em_qualquer_fase() {
+        for (ppm, fase) in [(0., 5.), (0., 100.), (0., 200.), (0., 300.), (0., 470.), (150., 50.), (-150., 400.), (500., 0.)] {
+            let (alvo, espera) = (833usize, 288.);
+            let mut q = DriftFifo::new(alvo);
+            let mut r = Rng(11);
+            let chega = |k: usize, r: &mut Rng| (k + 1) as f64 * 480. * (1. - ppm * 1e-6) + if k % 50 == 7 { 110. } else { r.next() as f64 * 40. };
+            let (mut k, mut prox, mut veio) = (0, 480., 0.);
+            let (mut faltas, mut lv) = (0, vec![]);
+            for n in 0..30_000usize {
+                let grade = (n + 2) as f64 * 480. + fase;
+                loop {
+                    let falta = !q.ready((grade - veio) as isize);
+                    if prox <= grade || falta && prox <= grade + espera { q.push(&[0.1; HOP]); veio = prox; k += 1; prox = chega(k, &mut r); } else { break }
+                }
+                let idade = (grade - veio) as isize;
+                let antes = q.available() as isize + idade;
+                let ok = q.pull_at(&mut [0.; HOP], idade);
+                if n > 50 { faltas += !ok as u32; lv.push(antes as f64) }
+            }
+            let fim = &lv[20_000..];
+            let m = fim.iter().sum::<f64>() / fim.len() as f64;
+            println!("{ppm} ppm, fase {fase}: atraso {m:.0}, faltas {faltas}, alvo {}", q.target());
+            assert!(faltas == 0 && (m - alvo as f64).abs() < 60.);
         }
     }
     #[test]

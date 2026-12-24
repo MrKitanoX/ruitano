@@ -54,19 +54,21 @@ impl Level {
 struct Tail { level: Level, cut: f32, hold: u32 }
 /// Pedacos de 2,5 ms.
 const PIECE: usize = 120;
-/// Abaixo da voz por este tanto (dB) comeca o corte. Medido em `mede_sobras`: com 22 a fala fraca perde 0,03 dB e
-/// as teclas nas pausas caem 5 dB; com 32 nada mudava.
-const UNDER: f32 = 22.;
+/// Abaixo da voz por este tanto (dB) comeca o corte. Medido em `mede_sobras`: com 18 a fala fraca perde 0,1 dB e
+/// as teclas nas pausas caem 7 dB; com 14, ou com espera menor que 100 ms, a fala fraca ja perde de 0,4 a 0,8 dB.
+const UNDER: f32 = 18.;
 /// Corte maximo na intensidade 1; proporcional abaixo dela.
-const CUT: f32 = 18.;
+const CUT: f32 = 36.;
+/// dB de corte por dB abaixo do limiar.
+const SLOPE: f32 = 2.5;
 const TAIL_HOLD: u32 = 40; // 100 ms
-const CLOSE: f32 = 0.15; // dB por pedaco = 60 dB/s
+const CLOSE: f32 = 0.4; // dB por pedaco = 160 dB/s
 impl Tail {
     fn new() -> Self { Self { level: Level::new(), cut: 0., hold: 0 } }
     /// `wet` = saida pura do modelo; `out` = o que vai para a call.
     fn run(&mut self, wet: &[f32; HOP], out: &mut [f32; HOP], max: f32) {
         let floor = self.level.feed(level_db(wet)) - UNDER;
-        let mut want: [f32; HOP / PIECE] = std::array::from_fn(|k| (1.5 * (floor - level_db(&wet[k * PIECE..][..PIECE]))).clamp(0., max));
+        let mut want: [f32; HOP / PIECE] = std::array::from_fn(|k| (SLOPE * (floor - level_db(&wet[k * PIECE..][..PIECE]))).clamp(0., max));
         // Abre um pedaco antes de a fala chegar.
         for k in 0..want.len() - 1 { want[k] = want[k].min(want[k + 1]) }
         for (w, o) in want.iter().zip(out.chunks_exact_mut(PIECE)) {
@@ -335,7 +337,8 @@ mod tests {
         let mut r = Rng(3);
         let mut e = 0f32;
         let teclas: Vec<f32> = (0..v.len()).map(|i| { if i % 9_000 < 2 { e = 1. } e *= 0.997; r.next() * e }).collect();
-        for (nome, n, snr) in [("limpa", &gente, 200.), ("vozes", &gente, 15.), ("vozes", &gente, 25.), ("teclas", &teclas, 10.), ("teclas", &teclas, 20.)] {
+        let chiado: Vec<f32> = (0..v.len()).map(|_| r.next()).collect();
+        for (nome, n, snr) in [("limpa", &gente, 200.), ("chiado", &chiado, 10.), ("chiado", &chiado, 20.), ("vozes", &gente, 15.), ("vozes", &gente, 25.), ("teclas", &teclas, 10.), ("teclas", &teclas, 20.)] {
             let k = ((pw(&v) / pw(n)) as f32).sqrt() * 10f32.powf(-snr / 20.);
             let x: Vec<f32> = v.iter().zip(n).map(|(a, b)| a + b * k).collect();
             for i in [0.7, 1.] {

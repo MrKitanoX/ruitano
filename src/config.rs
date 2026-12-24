@@ -9,7 +9,8 @@ pub const VOICE_MAX: f32 = 4.0;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Ganho linear da voz filtrada, VOICE_MIN..=VOICE_MAX. 1 = como sai do filtro.
+    /// Volume da voz filtrada, VOICE_MIN..=VOICE_MAX. 1 = como sai do filtro; acima disso, quao perto de uma voz
+    /// alta de call ela fica (ver `dsp::mix::Volume`).
     pub voice_volume: f32,
     pub enabled: bool,
     /// None = microfone padrao do Windows (nunca um cabo virtual).
@@ -33,7 +34,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { voice_volume: 1.0, enabled: true, mic_id: None, intensity: 0.7, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
+        Self { voice_volume: 1.0, enabled: true, mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
     }
 }
 fn defaults() -> Map<String, Value> {

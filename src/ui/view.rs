@@ -122,7 +122,7 @@ impl App {
         let v = (self.m.cfg.voice_volume * 100.0).round() as u32;
         label_value(ui, p, "Volume da sua voz", &format!("{v}%"), 14.0);
         changed |= slider(ui, p, "volume-voz", &mut self.m.cfg.voice_volume, Scale::Gain(VOICE_MIN, VOICE_MAX), true);
-        text(ui, match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 201.. => "Alto: o som para de subir quando já está forte.", _ => "Dois cliques na barra voltam para 100%." }, theme::body(12.5), p.text2, 1);
+        text(ui, match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 101.. => "Mais alta e mais clara, sem estourar.", _ => "Dois cliques na barra voltam para 100%." }, theme::body(12.5), p.text2, 1);
         ui.add_space(12.0);
         line(ui, p);
         self.voice_ui(ui, p);
