@@ -1,6 +1,6 @@
 //! As abas: barra, cabecalho de cada uma e as telas Efeitos, Atalhos e Sobre. Voz fica em `view.rs`, Transmitir em `pads.rs`.
 use super::{sys, theme::{self, Pal}, view::{hint, label_value, line, text}, widgets::*, App};
-use crate::{dsp::efeitos::{self, EFFECTS}, sons::ACTS};
+use crate::{dsp::efeitos::{self, EFFECTS, ORDER}, sons::ACTS};
 use egui::{pos2, vec2, Align2, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 
@@ -75,13 +75,14 @@ impl App {
             self.m.cfg.effect_on = false;
             changed = true;
         }
-        ui.add_space(16.0);
+        ui.add_space(14.0);
+        self.live_ui(ui, p);
         let w = (ui.available_width() - PAD * 2.0 - GAP * 2.0) / 3.0;
         for row in 0..EFFECTS.len().div_ceil(3) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0 + GAP), Sense::hover());
             for col in 0..3 {
-                let i = row * 3 + col;
-                let Some((id, name, _)) = EFFECTS.get(i) else { break };
+                let Some(&i) = ORDER.get(row * 3 + col) else { break };
+                let (id, name, _) = &EFFECTS[i];
                 let q = Rect::from_min_size(pos2(r.left() + PAD + col as f32 * (w + GAP), r.top()), vec2(w, 62.0));
                 let o = ui.interact(q, Id::unique(("efeito", *id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 let sel = i == cur;
@@ -112,7 +113,7 @@ impl App {
             self.key_row(ui, p, super::pads::Slot::Effect(cur), &format!("Tecla de {}", EFFECTS[cur].1));
         } else { ui.add_space(4.0); }
         line(ui, p);
-        self.voice_ui(ui, p, false);
+        self.test_ui(ui, p, false);
         line(ui, p);
         ui.add_space(12.0);
         text(ui, "O efeito entra depois do filtro de ruído e só muda a sua voz. Os sons e os aplicativos que você transmite passam sem ele.", theme::body(12.5), p.text2, 3);
@@ -129,7 +130,7 @@ impl App {
         text(ui, "Efeitos de voz", theme::strong(14.0), p.text, 1);
         text(ui, "Um toque liga o efeito, outro toque volta à sua voz.", theme::body(12.5), p.text2, 1);
         ui.add_space(4.0);
-        for (i, e) in EFFECTS.iter().enumerate().skip(1) { self.key_row(ui, p, super::pads::Slot::Effect(i), e.1); }
+        for i in ORDER.into_iter().skip(1) { self.key_row(ui, p, super::pads::Slot::Effect(i), EFFECTS[i].1); }
         ui.add_space(6.0);
         line(ui, p);
         ui.add_space(14.0);
@@ -223,6 +224,12 @@ fn wave(ui: &Ui, r: Rect, i: usize, c: egui::Color32) {
             8 => t * t * 0.9 + 0.1,
             9 => (1.0 - t).powf(1.6) * (0.75 + 0.25 * s(2.0)) + 0.05,
             10 => [1.0, 0.7, 0.1, 0.1, 0.65, 0.45, 0.1, 0.1, 0.4, 0.28, 0.1, 0.1, 0.24, 0.16, 0.06][k],
+            12 => 0.2 + 0.65 * s(1.3) * bell.sqrt(),
+            13 => 0.3 + 0.6 * s(0.6) * bell.sqrt(),
+            14 => 0.55 + 0.45 * s(0.25),
+            15 => if k % 2 == 0 { 0.75 * bell } else { 0.25 },
+            16 => bell * (0.55 + 0.3 * (x * 2.4).sin()),
+            17 => 0.08 + 0.16 * s(3.7),
             _ => 0.35 + 0.22 * (x * 0.75).sin(),
         };
         let h = (v.clamp(0.0, 1.0) * r.height()).max(2.5);

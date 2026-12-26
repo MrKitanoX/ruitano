@@ -47,6 +47,9 @@ pub struct Shared {
     pub tone_eq: [AtomicU32; 3],
     /// proximo teste: 0 = original e depois filtrado; 1 = so o filtrado, repetindo ate parar, para comparar timbres
     pub test_loop: AtomicU32,
+    /// ouvir a propria voz ao vivo: a janela pede (0/1); o motor responde 0 = desligado, 1 = tocando, 2 = nao deu
+    pub listen: AtomicU32,
+    pub listen_state: AtomicU32,
 }
 pub const PLAYING: usize = 8;
 #[repr(u32)]

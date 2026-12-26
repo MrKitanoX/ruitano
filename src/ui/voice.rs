@@ -21,6 +21,7 @@ pub struct VoiceTest {
 impl VoiceTest {
     /// `again`: repete a gravacao filtrada ate parar, para comparar timbres.
     pub fn start(&mut self, sh: &Shared, now: Instant, again: bool) {
+        sh.listen.store(0, Relaxed); // um por vez
         *self = Self { asked: Some((now, sh.test_state.load(Relaxed))), stopped: None, seen: true };
         sh.test_loop.store(again as u32, Relaxed);
         sh.test_start.fetch_add(1, Relaxed);
@@ -45,6 +46,39 @@ impl VoiceTest {
 
 impl App {
     pub(super) fn voice_ui(&mut self, ui: &mut Ui, p: &Pal, compare: bool) {
+        self.test_ui(ui, p, compare);
+        self.live_ui(ui, p);
+    }
+    /// Ouvir a propria voz ao vivo, do jeito que a call ouve.
+    pub(super) fn live_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let sh = self.m.sh;
+        let (stopped, blocked, nomic, _) = self.m.trouble();
+        let can = !(stopped || blocked || nomic || self.m.live.still.load(Relaxed) || self.m.status() == Status::Starting);
+        let on = can && sh.listen.load(Relaxed) != 0;
+        let desc = match sh.listen_state.load(Relaxed) {
+            2 if on => "Não deu para tocar. Veja se há um fone ligado.",
+            _ if on && sh.muted.load(Relaxed) != 0 => "Seu microfone está mudo.",
+            _ if on => "Você está se ouvindo, com um pequeno atraso.",
+            _ => "Use fone. Na caixa de som dá microfonia.",
+        };
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
+        let bw = 84.0;
+        let tw = w - PAD * 2.0 - bw - 16.0;
+        put(ui.painter(), pos2(r.left() + PAD, r.top() + 1.0), galley(ui, "Ouvir minha voz ao vivo", theme::strong(14.0), p.text, tw, 1));
+        put(ui.painter(), pos2(r.left() + PAD, r.top() + 21.0), galley(ui, desc, theme::body(12.5), p.text2, tw, 2));
+        let br = Rect::from_min_size(pos2(r.right() - PAD - bw, r.top() + 5.0), vec2(bw, 34.0));
+        let label = if on { "Parar" } else { "Ouvir" };
+        if !can { return button_off(ui, br, label, p.field, p.off_knob, p.line); }
+        let (bg, fg, edge) = if on { (p.on, p.on_knob, p.on) } else { (p.field, p.text, p.field_line) };
+        if button(ui, Id::unique("ouvir-ao-vivo"), br, label, bg, fg, edge, p.focus) {
+            let now = Instant::now();
+            if !on && (1..=3).contains(&sh.test_state.load(Relaxed)) { self.voice.stop(sh, now); }
+            sh.listen.store(!on as u32, Relaxed);
+            ui.ctx().request_repaint_after(Duration::from_millis(1));
+        }
+    }
+    pub(super) fn test_ui(&mut self, ui: &mut Ui, p: &Pal, compare: bool) {
         let (now, sh) = (Instant::now(), self.m.sh);
         let (stopped, blocked, nomic, nocable) = self.m.trouble();
         let can = !(stopped || blocked || nomic || self.m.live.still.load(Relaxed) || self.m.status() == Status::Starting);

@@ -172,10 +172,10 @@ mod tests {
         assert!(sh.voice_gain() > 2.0);
         click(&ctx, &mut app, 300.0, 312.0);
         assert_eq!(sh.voice_gain(), 1.0, "dois cliques voltam para 100%");
-        click(&ctx, &mut app, 200.0, 548.0);
+        click(&ctx, &mut app, 200.0, 606.0);
         assert_eq!(sh.echo.load(Relaxed), 1, "eco");
-        click(&ctx, &mut app, 200.0, 490.0); // abre a lista de microfones
-        click(&ctx, &mut app, 200.0, 623.0); // terceiro item
+        click(&ctx, &mut app, 200.0, 548.0); // abre a lista de microfones
+        click(&ctx, &mut app, 200.0, 681.0); // terceiro item
         assert_eq!(app.m.cfg.mic_id.as_deref(), Some("b"), "microfone");
         assert!(!egui::Popup::is_any_open(&ctx), "a lista fecha depois da escolha");
         assert_eq!(sh.test_start.load(Relaxed), 0);
@@ -186,6 +186,10 @@ mod tests {
         click(&ctx, &mut app, 334.0, 396.0);
         assert_eq!((sh.test_start.load(Relaxed), sh.test_stop.load(Relaxed)), (1, 1), "parar");
         sh.test_state.store(0, Relaxed);
+        click(&ctx, &mut app, 334.0, 450.0);
+        assert_eq!(sh.listen.load(Relaxed), 1, "ouvir ao vivo");
+        click(&ctx, &mut app, 334.0, 450.0);
+        assert_eq!(sh.listen.load(Relaxed), 0, "parar de ouvir");
         // timbre: preset, controle, comparar e desfazer
         app.go(tabs::Tab::Tone);
         frame(&ctx, &mut app, vec![]);
@@ -200,16 +204,18 @@ mod tests {
         click(&ctx, &mut app, 334.0, 300.0);
         assert_eq!(sh.test_stop.load(Relaxed), 2, "parar");
         sh.test_state.store(0, Relaxed);
-        click(&ctx, &mut app, 370.0, 386.0);
+        click(&ctx, &mut app, 370.0, 444.0);
         assert_eq!(sh.tone().1, [12.0, 0.0, 0.0], "grave no maximo");
         click(&ctx, &mut app, 330.0, 39.0);
         assert_eq!(sh.tone().1, [0.0; 3], "desfazer");
         // abas: efeito, editor de som, atalhos e sobre
         app.go(tabs::Tab::Effects);
         frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, 320.0, 190.0);
+        click(&ctx, &mut app, 200.0, 176.0);
+        assert_eq!(sh.effect.load(Relaxed), 12, "feminina");
+        click(&ctx, &mut app, 320.0, 386.0);
         assert_eq!(sh.effect.load(Relaxed), 5, "robo");
-        click(&ctx, &mut app, 80.0, 120.0);
+        click(&ctx, &mut app, 80.0, 176.0);
         assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (0, "robo"), "normal guarda a escolha");
         app.m.board.pads = vec![crate::sons::Pad { id: 4, name: "Oi".into(), file: "x.wav".into(), ..Default::default() }];
         for t in [tabs::Tab::Keys, tabs::Tab::About, tabs::Tab::Cast] { app.go(t); frame(&ctx, &mut app, vec![]); }

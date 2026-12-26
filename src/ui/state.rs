@@ -181,6 +181,7 @@ impl Model {
         if self.board_dirty.is_some() || self.board_retry.is_some() { self.board_now(); }
         // fechou no meio do teste: nao deixa tocando sozinho
         if (1..=3).contains(&self.sh.test_state.load(Relaxed)) { self.sh.test_stop.fetch_add(1, Relaxed); }
+        self.sh.listen.store(0, Relaxed);
         self.sh.ui_alive.store(0, Relaxed);
         let _ = self.cmd.send(Cmd::Quit);
     }
@@ -246,7 +247,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
 fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>) {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
     let (mut beat, mut beat_at) = (sh.engine_beat.load(Relaxed), Instant::now());
-    let (mut sum, mut n, mut last_state) = (0.0f32, 0u32, [0u32; 16]);
+    let (mut sum, mut n, mut last_state) = (0.0f32, 0u32, [0u32; 18]);
     let mut pending = 0;
     let (mut ensured, mut zero_since) = (Instant::now(), Instant::now());
     let (mut vis, mut round, mut calm) = (true, 0u32, 0u32);
@@ -302,7 +303,7 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
         let state = [sh.status.load(Relaxed), sh.app_state.load(Relaxed), sh.enabled.load(Relaxed), sh.echo.load(Relaxed), sh.app_on.load(Relaxed),
             sh.config_gen.load(Relaxed), l.cpu.load(Relaxed), l.stopped.load(Relaxed) as u32, l.mute.load(Relaxed) as u32,
             still as u32, test, if (1..=3).contains(&test) { (getf(&sh.test_progress) * 120.0) as u32 } else { 0 },
-            sh.muted.load(Relaxed), sh.effect.load(Relaxed),
+            sh.muted.load(Relaxed), sh.effect.load(Relaxed), sh.listen.load(Relaxed), sh.listen_state.load(Relaxed),
             sh.playing.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),
             if l.watch.load(Relaxed) { sh.playing_at.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))) } else { 0 }];
         // sem foco (jogo em outro monitor), desenha metade das vezes

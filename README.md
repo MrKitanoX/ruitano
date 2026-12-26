@@ -7,7 +7,8 @@ Filtro de ruído de microfone para o Windows 11, para usar em qualquer aplicativ
 ## O que faz
 - **Filtro de ruído** com intensidade de 0 a 100, cancelamento de eco e volume da voz.
 - **Timbre da voz**: 5 opções prontas (Natural, Clara, Encorpada, Locutor e Suave) e ajuste de grave, clareza e brilho. Você grava 6 segundos e troca de timbre ouvindo a mesma gravação.
-- **Efeitos de voz**: 11 efeitos, com força ajustável e uma tecla para cada um.
+- **Ouvir ao vivo**: escute no fone a sua voz do jeito que a chamada ouve.
+- **Efeitos de voz**: 17 vozes (feminina, masculina, sussurro, robô e outras), com força ajustável e uma tecla para cada um.
 - **Transmitir**: o som de um aplicativo e os seus próprios sons (MP3, WAV, M4A, OGG, FLAC, WMA e vídeos), com nome, foto, trecho e tecla.
 - **Atalhos** que valem dentro de jogos e funcionam com o Stream Deck.
 - **Atualização** por um botão, dentro do próprio programa.

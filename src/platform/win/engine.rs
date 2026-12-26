@@ -11,7 +11,7 @@
 use super::apps::AppCapture;
 use super::devices::{enumerator, open_device, scan, Com, Snapshot};
 use crate::config::Config;
-use crate::dsp::{aec::{self, EchoCanceller}, denoise::{self, Denoiser}, efeitos::Effects, mix::{DriftFifo, Gate, Mixer}, ring::{ring, RingRx}, timbre::Timbre};
+use crate::dsp::{aec::{self, EchoCanceller}, denoise::{self, Denoiser}, efeitos::Effects, mix::{DriftFifo, Gate, Mixer}, ring::{ring, RingRx, RingTx}, timbre::Timbre};
 use crate::shared::{getf, setf, Shared, Status};
 use crate::HOP;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
@@ -113,6 +113,8 @@ pub(super) struct Ctl {
     pub pads: Port<App>,
     /// "Testar minha voz": gravação em curso, e a completa de volta para o supervisor.
     take: Port<Box<Take>>,
+    /// "Ouvir ao vivo": por onde a voz pronta vai para o fone.
+    ear: Port<Ear>,
     take_done: Slot<Take>,
 }
 
@@ -120,7 +122,7 @@ impl Ctl {
     pub fn new() -> Result<Self> {
         Ok(Self {
             stop: AtomicBool::new(false), notify: Ev::auto()?, devices_changed: AtomicBool::new(false), wake_audio: Ev::auto()?,
-            quit_audio: AtomicBool::new(false), mic: Port::new(), out: Port::new(), refr: Port::new(), app: Port::new(), pads: Port::new(), take: Port::new(), take_done: Slot::new(),
+            quit_audio: AtomicBool::new(false), mic: Port::new(), out: Port::new(), refr: Port::new(), app: Port::new(), pads: Port::new(), take: Port::new(), ear: Port::new(), take_done: Slot::new(),
         })
     }
 }
@@ -829,6 +831,74 @@ impl VoiceTest {
     }
 }
 
+// ---------------------------------------------------------------- "Ouvir ao vivo"
+
+/// A voz como a call a ouve, sem os sons nem o aplicativo transmitido, a caminho do fone.
+struct Ear { tx: RingTx, loud: Mixer }
+/// Toca em thread própria, como o teste: um fone lento não pode atrasar a call.
+struct Listen { id: String, stop: Arc<AtomicBool>, th: Option<JoinHandle<()>> }
+impl Listen {
+    fn start(c: &Ctl, id: &str, null: bool) -> Self {
+        let (tx, rx) = ring(8_192);
+        c.ear.post(Some(Ear { tx, loud: Mixer::new() }));
+        c.wake_audio.set();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st, dev) = (stop.clone(), id.to_string());
+        let th = std::thread::Builder::new().name("nitido-ouvir".into()).spawn(move || { let _com = Com::new(); let _ = hear(rx, &dev, null, &st); }).ok();
+        Self { id: id.into(), stop, th }
+    }
+    fn alive(&self) -> bool { self.th.as_ref().is_some_and(|t| !t.is_finished()) }
+}
+impl Drop for Listen {
+    fn drop(&mut self) { self.stop.store(true, Release); if let Some(t) = self.th.take() { let _ = t.join(); } }
+}
+fn hear(mut rx: RingRx, id: &str, null: bool, stop: &AtomicBool) -> Result<()> {
+    let mut out = if null { Out::null()? } else { Out::open(&enumerator()?, id, false)? };
+    let mut task = 0;
+    let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) };
+    let mut b = [0f32; HOP];
+    while rx.pop(&mut b) > 0 {} // o que chegou enquanto a saída abria já é passado
+    let (mut g, mut seen, mut left) = (0f32, Instant::now(), 6);
+    let r = out.start().and_then(|_| loop {
+        unsafe { WaitForSingleObject(out.ev.0, 100) };
+        while rx.len() >= HOP { rx.pop(&mut b); out.fifo.push(&b); }
+        let halt = stop.load(Acquire);
+        let fifo = &mut out.fifo;
+        let mut fed = false;
+        let r = Out::fill(&mut out.sink, |b| {
+            fed = true;
+            fifo.pull(b);
+            let to = if halt { 0. } else { 1. };
+            for v in b.iter_mut() { g += (to - g).clamp(-1. / HOP as f32, 1. / HOP as f32); *v *= g * PLAY_GAIN; }
+            if halt { left -= 1 } // o fade e o que ainda está no aparelho
+            #[cfg(test)]
+            tests::PLAYED.lock().unwrap().extend_from_slice(b);
+        });
+        if r.is_err() || halt && left <= 0 { break r }
+        if fed { seen = Instant::now() }
+        if seen.elapsed() > STALL { break Err(AUDCLNT_E_DEVICE_INVALIDATED.into()) }
+    });
+    if let Ok(h) = mmcss { unsafe { let _ = AvRevertMmThreadCharacteristics(h); } }
+    r
+}
+/// Liga, desliga e religa quando a saída padrão muda. Roda no supervisor.
+fn listen_tick(s: &Shared, c: &Ctl, cur: &mut Option<Listen>, tries: &mut (u32, Instant), ok: bool, dev: Option<&String>) {
+    if !v_open(s) { s.listen.store(0, Relaxed) } // fechou a janela: não volta sozinho
+    let null = null_output();
+    let nowhere = "null".to_string();
+    let want = if null { Some(&nowhere) } else { dev }.filter(|_| ok && s.listen.load(Acquire) != 0 && s.quit.load(Relaxed) == 0);
+    if cur.as_ref().is_some_and(|l| Some(&l.id) != want || !l.alive()) {
+        if cur.as_ref().is_some_and(|l| !l.alive()) { tries.0 += 1 }
+        c.ear.post(None);
+        c.wake_audio.set();
+        *cur = None;
+        tries.1 = Instant::now();
+    }
+    if s.listen.load(Relaxed) == 0 { tries.0 = 0 }
+    if let (None, Some(id)) = (&cur, want) { if tries.0 < 3 && (tries.0 == 0 || tries.1.elapsed() > Duration::from_millis(500)) { *cur = Some(Listen::start(c, id, null)); } }
+    s.listen_state.store(if s.listen.load(Relaxed) == 0 { 0 } else if cur.is_some() { 1 } else if tries.0 >= 3 || (ok && want.is_none()) { 2 } else { 0 }, Release);
+}
+
 // ---------------------------------------------------------------- thread de áudio
 
 fn rms(b: &[f32]) -> f32 { (b.iter().map(|v| v * v).sum::<f32>() / b.len() as f32).sqrt() }
@@ -837,6 +907,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
     let _com = Com::new();
     let (mut voice, mut echo) = (Voice::new(), Echo::new());
     let mut take: Option<Box<Take>> = None;
+    let mut ear: Option<Ear> = None;
     let mut mixer = Mixer::new();
     let (mut tone, mut fx, mut gate) = (Timbre::new(), Effects::new(), Gate::default());
     let (mut pads, mut pbuf): (Option<App>, _) = (None, [0f32; HOP]);
@@ -867,6 +938,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
         if c.app.poll(&mut app) { if let Some(a) = &mut app { while a.rx.pop(&mut abuf) > 0 {} } }
         c.pads.poll(&mut pads);
         c.take.poll(&mut take);
+        c.ear.poll(&mut ear);
 
         let mut h = [c.wake_audio.0; 4];
         let mut n = 1;
@@ -900,6 +972,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                 fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
                 // O filtro continua rodando no mudo, para a volta sair limpa.
                 let duck = gate.process(f, s.muted.load(Relaxed) != 0, s.duck.load(Relaxed) != 0);
+                if let Some(e) = &mut ear { let mut y = *f; e.loud.process(&mut y, s.voice_gain(), None, 0.); e.tx.push(&y); }
                 // Desligar o som do app zera o ganho; o Mixer faz a descida e o supervisor remove a captura depois.
                 let gain = if s.app_on.load(Relaxed) != 0 { getf(&s.app_volume) * duck } else { 0. };
                 let pads = pads.as_mut().and_then(|a| {
@@ -939,7 +1012,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
             match o.service() { Ok(g) => if mic.as_ref().is_some_and(|m| !m.bad) { glitch(g) }, Err(_) => die(&c.out.dead, &mut o.bad) }
         }
     }
-    drop((mic, out, refr, app, pads, take));
+    drop((mic, out, refr, app, pads, take, ear));
     if let Ok(h) = mmcss { unsafe { let _ = AvRevertMmThreadCharacteristics(h); } }
 }
 
@@ -1027,6 +1100,8 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
     let (mut mic_err, mut out_err): (Option<HRESULT>, bool) = (None, false);
     let (mut next_scan, mut next_slow, mut idle_since, mut last) = (Instant::now(), Instant::now(), Instant::now(), Instant::now());
     let mut blocked = false;
+    let (mut listen, mut tries): (Option<Listen>, _) = (None, (0, Instant::now()));
+    s.listen.store(0, Relaxed);
     let mut test = VoiceTest::new(s); // contadores que já existiam não disparam nada
     s.status.store(Status::Starting as u32, Relaxed);
     while !c.stop.load(Acquire) {
@@ -1141,19 +1216,24 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
             else { Status::Running };
         s.status.store(st as u32, Relaxed);
         test.tick(s, &c, mic.is_some() && !blocked, playable(v).is_some(), null);
+        // O teste gravado e o ao vivo não tocam um por cima do outro.
+        if test.busy() { s.listen.store(0, Relaxed) }
+        listen_tick(s, &c, &mut listen, &mut tries, mic.is_some() && !blocked, playable(v));
         // Destrói aqui o que a thread de áudio devolveu.
-        if c.mic.sweep() | c.out.sweep() | c.refr.sweep() | c.app.sweep() | c.pads.sweep() | c.take.sweep() { c.wake_audio.set() }
-        unsafe { WaitForSingleObject(c.notify.0, if test.busy() { TICK_TEST } else if ui { TICK_UI } else { TICK }) };
+        if c.mic.sweep() | c.out.sweep() | c.refr.sweep() | c.app.sweep() | c.pads.sweep() | c.take.sweep() | c.ear.sweep() { c.wake_audio.set() }
+        unsafe { WaitForSingleObject(c.notify.0, if test.busy() || listen.is_some() { TICK_TEST } else if ui { TICK_UI } else { TICK }) };
     }
     test.cancel(&c); // já começa o fade enquanto o resto fecha
+    drop(listen);
+    s.listen_state.store(0, Relaxed);
     drop(audio);
     drop(app);
     drop(test);
     s.test_state.store(0, Relaxed);
     setf(&s.test_progress, 0.);
     // Os streams que sobraram nas caixas precisam morrer com o COM ainda aberto nesta thread.
-    c.mic.inbox.swap(None); c.out.inbox.swap(None); c.refr.inbox.swap(None); c.app.inbox.swap(None); c.pads.inbox.swap(None); c.take.inbox.swap(None); c.take_done.swap(None);
-    c.mic.trash.swap(None); c.out.trash.swap(None); c.refr.trash.swap(None); c.app.trash.swap(None); c.pads.trash.swap(None); c.take.trash.swap(None);
+    c.mic.inbox.swap(None); c.out.inbox.swap(None); c.refr.inbox.swap(None); c.app.inbox.swap(None); c.pads.inbox.swap(None); c.take.inbox.swap(None); c.ear.inbox.swap(None); c.take_done.swap(None);
+    c.mic.trash.swap(None); c.out.trash.swap(None); c.refr.trash.swap(None); c.app.trash.swap(None); c.pads.trash.swap(None); c.take.trash.swap(None); c.ear.trash.swap(None);
     drop(watch);
     for a in [&s.mic_level, &s.out_level, &s.app_level, &s.load] { setf(a, 0.) }
     s.app_state.store(0, Relaxed);
@@ -1661,6 +1741,43 @@ mod tests {
         println!("tocou {:.1} s, maior degrau {step:.3}, glitches {}", y.len() as f32 / 48_000., s.glitches.load(Relaxed));
         assert!(y.len() > 48_000 * 8 && s.glitches.load(Relaxed) == 0);
         report("timbres", s);
+        drop(e);
+        *SYNTH.lock().unwrap() = None;
+    }
+
+    /// Ouvir ao vivo no motor inteiro, com saídas nulas: liga, toca a voz com efeito, desliga, e a call não engasga.
+    #[test]
+    #[ignore = "abre o microfone real"]
+    fn hw_ouvir_ao_vivo() {
+        let _g = ONE.lock();
+        let ms = |n| std::thread::sleep(Duration::from_millis(n));
+        let s = setup(true, true, false);
+        s.enabled.store(0, Relaxed);
+        *SYNTH.lock().unwrap() = Some((0, vec![]));
+        let e = Engine::start(s);
+        wait(s, Status::Bypass);
+        ms(1500);
+        s.glitches.store(0, Relaxed);
+        let on = |want: u32| { let t = Instant::now(); while s.listen_state.load(Relaxed) != want { assert!(t.elapsed() < Duration::from_secs(2)); ms(2) } t.elapsed() };
+        for volta in 0..3 {
+            PLAYED.lock().unwrap().clear();
+            s.effect.store([0, 12, 13][volta], Relaxed);
+            s.listen.store(1, Relaxed);
+            let a = on(1);
+            ms(2500);
+            s.listen.store(0, Relaxed);
+            let b = on(0);
+            ms(150);
+            let y = std::mem::take(&mut *PLAYED.lock().unwrap());
+            let step = y.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0., f32::max) / PLAY_GAIN;
+            println!("ligou em {a:?}, desligou em {b:?}, {:.1} s, rms {:.3}, degrau {step:.3}", y.len() as f32 / 48_000., rms(&y[48_000..]) / PLAY_GAIN);
+            assert!(y.len() > 100_000 && rms(&y[48_000..96_000]) > 0. && step < 0.3 && y[y.len() - 1].abs() < 1e-6);
+        }
+        s.listen.store(1, Relaxed); on(1);
+        s.ui_alive.store(0, Relaxed); on(0);
+        assert_eq!(s.listen.load(Relaxed), 0, "fechar a janela desliga");
+        report("ao vivo", s);
+        assert_eq!(s.glitches.load(Relaxed), 0);
         drop(e);
         *SYNTH.lock().unwrap() = None;
     }

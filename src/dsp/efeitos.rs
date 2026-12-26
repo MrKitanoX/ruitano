@@ -1,10 +1,11 @@
 //! Efeitos de voz. Entram depois do filtro e antes do volume. Sem efeito, a voz passa intacta, bit a bit.
 //! Nao aloca depois de `new`. Trocas entram e saem em 10 ms.
+use super::garganta::{Shape, Throat, Tone};
 use crate::HOP;
 use std::f32::consts::{PI, TAU};
 
 /// (identificador gravado na config e usado em `--efeito`, nome, descricao). O indice 0 e "sem efeito".
-pub const EFFECTS: [(&str, &str, &str); 12] = [
+pub const EFFECTS: [(&str, &str, &str); 18] = [
     ("nenhum", "Normal", "Sua voz, sem efeito"),
     ("grossa", "Voz grossa", "Mais grave"),
     ("fina", "Voz fina", "Mais aguda"),
@@ -17,14 +18,22 @@ pub const EFFECTS: [(&str, &str, &str); 12] = [
     ("caverna", "Caverna", "Lugar enorme e vazio"),
     ("eco", "Eco", "Repete o que você fala"),
     ("aquario", "Aquário", "Debaixo d’água"),
+    ("feminina", "Feminina", "Voz de mulher"),
+    ("masculina", "Masculina", "Voz de homem"),
+    ("gigante", "Gigante", "Enorme e profunda"),
+    ("desenho", "Desenho", "Personagem de desenho animado"),
+    ("idosa", "Idosa", "Trêmula, de mais idade"),
+    ("sussurro", "Sussurro", "Só o sopro, sem voz"),
 ];
+/// Ordem na janela. O indice nao muda: e o que os processos trocam entre si.
+pub const ORDER: [usize; 18] = [0, 12, 13, 1, 2, 14, 15, 16, 17, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 pub fn index_of(id: &str) -> u32 { EFFECTS.iter().position(|e| e.0.eq_ignore_ascii_case(id)).unwrap_or(0) as u32 }
 
 #[derive(Clone, Copy, Default)]
-struct Biquad { b: [f32; 3], a: [f32; 2], z: [f32; 2] }
+pub(super) struct Biquad { b: [f32; 3], a: [f32; 2], z: [f32; 2] }
 impl Biquad {
     /// Passa-baixa (`high` = false) ou passa-alta de 2a ordem.
-    fn new(f: f32, q: f32, high: bool) -> Self {
+    pub(super) fn new(f: f32, q: f32, high: bool) -> Self {
         let w = TAU * f / 48_000.;
         let (c, al) = (w.cos(), w.sin() / (2. * q));
         let k = if high { 1. + c } else { 1. - c };
@@ -32,7 +41,7 @@ impl Biquad {
         Self { b: [k / 2. / a0, if high { -k } else { k } / a0, k / 2. / a0], a: [-2. * c / a0, (1. - al) / a0], z: [0.; 2] }
     }
     #[inline]
-    fn run(&mut self, x: f32) -> f32 {
+    pub(super) fn run(&mut self, x: f32) -> f32 {
         let y = self.b[0] * x + self.z[0];
         self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
         self.z[1] = self.b[2] * x - self.a[1] * y;
@@ -136,15 +145,15 @@ impl Room {
     }
 }
 
-pub struct Effects { cur: u32, mix: f32, amount: f32, pitch: Pitch, line: Line, room: Room, q: [Biquad; 3], ph: [f32; 2], env: f32, noise: u32, lp: f32 }
+pub struct Effects { cur: u32, mix: f32, amount: f32, pitch: Pitch, throat: Throat, line: Line, room: Room, q: [Biquad; 3], ph: [f32; 2], env: f32, noise: u32, lp: f32 }
 impl Default for Effects { fn default() -> Self { Self::new() } }
 impl Effects {
     pub fn new() -> Self {
-        Self { cur: 0, mix: 0., amount: 0.5, pitch: Pitch::new(), line: Line::new(32_768), room: Room::new(), q: [Biquad::default(); 3], ph: [0.; 2], env: 0., noise: 1, lp: 0. }
+        Self { cur: 0, mix: 0., amount: 0.5, pitch: Pitch::new(), throat: Throat::new(), line: Line::new(32_768), room: Room::new(), q: [Biquad::default(); 3], ph: [0.; 2], env: 0., noise: 1, lp: 0. }
     }
     fn enter(&mut self, kind: u32, amount: f32) {
         // So limpa o que o efeito usa: zerar tudo tocaria memoria a toa.
-        match kind { 1..=4 | 6 => self.pitch.clear(), _ => {} }
+        match kind { 1..=4 | 6 => self.pitch.clear(), 12..=17 => self.throat.clear(), _ => {} }
         match kind { 5 | 8 | 10 | 11 => self.line.clear(), 9 => self.room.clear(), _ => {} }
         (self.cur, self.mix, self.amount, self.ph, self.env, self.lp) = (kind, 0., amount, [0.; 2], 0., 0.);
         self.q = match kind {
@@ -153,6 +162,8 @@ impl Effects {
             7 => [Biquad::new(450., 0.8, true), Biquad::new(450., 0.6, true), Biquad::new(2_900., 0.9, false)],
             8 => [Biquad::new(550., 1.1, true), Biquad::new(3_600., 1.3, false), Biquad::new(4_500., 0.7, false)],
             11 => [Biquad::new(650., 1.4, false), Biquad::new(900., 0.7, false), Biquad::default()],
+            12 | 15 => [Biquad::new(130., 0.7, true), Biquad::default(), Biquad::default()],
+            17 => [Biquad::new(350., 0.7, true), Biquad::default(), Biquad::default()],
             _ => [Biquad::default(); 3],
         };
     }
@@ -225,6 +236,17 @@ impl Effects {
                 self.line.push(x + self.lp * (0.25 + 0.35 * a));
                 x + self.lp * (0.35 + 0.45 * a)
             }
+            12 | 15 | 17 => {
+                let y = self.throat.run(x, match self.cur {
+                    12 => Shape { tone: Tone::To(175. + 60. * a, 1., 2.3), size: 1.08 + 0.15 * a, shake: 0., whisper: false },
+                    15 => Shape { tone: Tone::To(270. + 90. * a, 1.2, 3.2), size: 1.22 + 0.25 * a, shake: 0., whisper: false },
+                    _ => Shape { tone: Tone::By(1.), size: 1. + 0.1 * a, shake: 0., whisper: true },
+                });
+                self.q[0].run(y)
+            }
+            13 => self.throat.run(x, Shape { tone: Tone::To(130. - 40. * a, 0.42, 1.), size: 0.96 - 0.15 * a, shake: 0., whisper: false }),
+            14 => self.throat.run(x, Shape { tone: Tone::By(0.78 - 0.25 * a), size: 0.86 - 0.2 * a, shake: 0., whisper: false }),
+            16 => self.throat.run(x, Shape { tone: Tone::By(1.08), size: 1.04, shake: 0.35 + 0.65 * a, whisper: false }),
             _ => {
                 self.line.push(x);
                 let w = (self.turn(0, 2.7) * TAU).sin() + 0.5 * (self.turn(1, 1.1) * TAU).sin();
@@ -263,13 +285,13 @@ mod tests {
     }
     #[test]
     fn sem_efeito_e_identico_e_trocas_sem_estalo() {
-        let x = voz(HOP * 900, 130.);
+        let x = voz(HOP * 1200, 130.);
         let mut e = Effects::new();
         assert_eq!(go(&x, |_, f| e.process(f, 0, 1.)), x);
         assert_eq!(go(&x, |_, f| e.process(f, 99, f32::NAN)), x, "indice de outra versao");
         // passa por todos, volta ao normal: de novo bit a bit, e nenhum salto maior que o da propria voz aguda
-        let y = go(&x, |k, f| e.process(f, if k < 720 { (k / 60) as u32 } else { 0 }, 0.7));
-        assert_eq!(y[723 * HOP..], x[723 * HOP..]);
+        let y = go(&x, |k, f| e.process(f, if k < 1080 { (k / 60) as u32 } else { 0 }, 0.7));
+        assert_eq!(y[1083 * HOP..], x[1083 * HOP..]);
         assert!(y.iter().all(|v| v.is_finite() && v.abs() < 2.));
     }
     #[test]
@@ -284,6 +306,35 @@ mod tests {
                 let r = 12. * (tom(&y[at + 700..]) / tom(&x[at..])).log2();
                 println!("{hz} Hz, {}: {r:+.2} semitons (pedido {st:+.2})", EFFECTS[kind as usize].1);
                 assert!((r - st).abs() < 0.8);
+            }
+        }
+    }
+    /// Pulsos por ressonancias fixas, como uma vogal: o tom e o tamanho da garganta sao independentes.
+    fn vogal(n: usize, hz: f32) -> Vec<f32> {
+        let mut r = [(700f32, 90f32), (1220., 110.), (2600., 160.)].map(|(f, bw)| { let p = (-PI * bw / 48_000.).exp(); (2. * p * (TAU * f / 48_000.).cos(), -p * p, 0f32, 0f32) });
+        let mut ph = 0f32;
+        (0..n).map(|i| {
+            ph += hz * (1. + 0.04 * (i as f32 / 48_000. * 9.).sin()) / 48_000.;
+            let x = if ph >= 1. { ph -= 1.; 1. } else { 0. };
+            r.iter_mut().map(|r| { let y = x + r.0 * r.2 + r.1 * r.3; (r.3, r.2) = (r.2, y); y }).sum::<f32>() * 0.02
+        }).collect()
+    }
+    fn pico(x: &[f32], lo: f32, hi: f32) -> f32 { // envelope: forca media numa janela de 300 Hz
+        let p = |f: f32| { let (s, c) = x.iter().enumerate().fold((0f32, 0f32), |(s, c), (i, v)| { let w = (i as f32 * f / 48_000.).fract() * TAU; (s + v * w.sin(), c + v * w.cos()) }); s * s + c * c };
+        let e: Vec<(f32, f32)> = (0..((hi - lo) / 20.) as usize).map(|k| (lo + 20. * k as f32, p(lo + 20. * k as f32))).collect();
+        e.iter().map(|(f, _)| (*f, e.iter().filter(|b| (b.0 - f).abs() < 150.).map(|b| b.1).sum::<f32>())).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0
+    }
+    #[test]
+    fn garganta_e_tom_independentes() {
+        for hz in [95., 125., 200.] {
+            let x = vogal(HOP * 300, hz);
+            for (kind, alvo, size) in [(12u32, 205f32, 1.155f32), (13, 110., 0.885)] {
+                let mut e = Effects::new();
+                let y = go(&x, |_, f| e.process(f, kind, 0.5));
+                let (t, f) = (tom(&y[96_000..]), pico(&y[96_000..105_600], 2_000., 3_600.) / pico(&x[96_000..105_600], 2_000., 3_600.));
+                let quer = if kind == 12 { alvo.max(hz) } else { alvo.min(hz) };
+                println!("{hz} Hz, {}: tom {t:.0} Hz (pedido {quer:.0}), ressonancia x{f:.2} (pedido x{size:.2})", EFFECTS[kind as usize].1);
+                assert!((t / quer - 1.).abs() < 0.08 && (f - size).abs() < 0.07);
             }
         }
     }
