@@ -32,6 +32,8 @@ pub struct Config {
     pub effect_on: bool,
     pub effect_amount: f32, // 0..=1
     pub duck: bool,
+    /// o efeito da voz vale tambem para os sons e o aplicativo transmitidos
+    pub cast_fx: bool,
     pub pads_volume: f32,  // 0..=2
     pub pads_monitor: f32, // 0..=1
     /// procurar versao nova ao abrir a janela
@@ -39,7 +41,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { voice_volume: 1.0, enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
+        Self { voice_volume: 1.0, enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, cast_fx: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
     }
 }
 fn defaults() -> Map<String, Value> {

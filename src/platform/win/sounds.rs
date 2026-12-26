@@ -3,7 +3,7 @@
 //! Sem som tocando a thread dorme e nenhuma saída fica aberta.
 use super::devices::{enumerator, scan, Com};
 use super::engine::{playable, App, Ctl, Out};
-use crate::dsp::{mix::DriftFifo, ring::{ring, RingRx, RingTx}};
+use crate::dsp::{efeitos::Effects, mix::DriftFifo, ring::{ring, RingRx, RingTx}};
 use crate::shared::{getf, Shared, PLAYING};
 use crate::sons::{inside, Pad, PHOTO};
 use crate::HOP;
@@ -371,6 +371,8 @@ fn session(s: &'static Shared, c: &Ctl, rx: &mpsc::Receiver<Cmd>, v: &mut Vec<Vo
     clock.start()?;
     let mut idle: Option<Instant> = None;
     let (mut a, mut b) = ([0f32; HOP], [0f32; HOP]);
+    // Um para a call e um para o fone: quem transmite ouve o som como ele sai.
+    let mut fx = [Effects::new(), Effects::new()];
     loop {
         let mut h: [HANDLE; 2] = [clock.ev.0; 2];
         let n = if let Some(o) = &ear { h[1] = o.ev.0; 2 } else { 1 };
@@ -381,6 +383,7 @@ fn session(s: &'static Shared, c: &Ctl, rx: &mpsc::Receiver<Cmd>, v: &mut Vec<Vo
         let g = (getf(&s.pads_volume).clamp(0., 2.), getf(&s.pads_monitor).clamp(0., 1.));
         Out::fill(&mut clock.sink, |_| {
             blend(v, &mut a, &mut b, g);
+            for (f, x) in fx.iter_mut().zip([&mut a, &mut b]) { f.process(x, s.cast(), getf(&s.effect_amount)) }
             #[cfg(test)]
             tests::HEARD.lock().unwrap().extend_from_slice(&a);
             tx.push(&a);

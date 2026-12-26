@@ -246,7 +246,13 @@ mod tests {
         sh.playing_at[2].store(55, Relaxed);
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
-        drag(&mut app, 100.0, 60.0, 78.0 + 58.0 + 65.0 + 41.0);
+        // botao "Aplicar efeito no que eu transmito", logo abaixo do som do aplicativo
+        assert_eq!(sh.cast_fx.load(Relaxed), 0);
+        drag(&mut app, 200.0, 200.0, 78.0 + 65.0 + 28.0);
+        assert_eq!(sh.cast_fx.load(Relaxed), 1, "o efeito vale para o que transmite");
+        drag(&mut app, 200.0, 200.0, 78.0 + 65.0 + 28.0);
+        assert_eq!(sh.cast_fx.load(Relaxed), 0);
+        drag(&mut app, 100.0, 60.0, 78.0 + 58.0 + 65.0 + 41.0 + 57.0);
         assert!(sh.playing_at[2].load(Relaxed) < 15, "pulou para {}", sh.playing_at[2].load(Relaxed));
         sh.playing[2].store(0, Relaxed);
         app.go(tabs::Tab::Voice);

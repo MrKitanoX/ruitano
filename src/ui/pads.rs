@@ -206,6 +206,7 @@ impl App {
         if self.head(ui, p, h, "Transmitir", &sub, (!playing.is_empty()).then_some("Parar tudo")) { self.m.send(Ask::StopAll, 0); }
 
         let mut changed = self.app_audio(ui, p, lists);
+        changed |= self.cast_effect(ui, p);
         line(ui, p);
 
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
@@ -244,6 +245,16 @@ impl App {
         changed |= slider(ui, p, "volume-fone", &mut self.m.cfg.pads_monitor, Scale::Linear(1.0), true);
         ui.add_space(12.0);
         if changed { self.m.changed(); }
+    }
+
+    /// O efeito da voz tambem nos sons e no aplicativo.
+    fn cast_effect(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        use crate::dsp::efeitos::{index_of, EFFECTS};
+        let k = index_of(&self.m.cfg.effect) as usize;
+        let desc = if !self.m.cfg.effect_on || k == 0 { "Usa o efeito da aba Efeitos. Nenhum ligado agora.".to_string() }
+            else if self.m.cfg.cast_fx { format!("Sons e aplicativo saem com o efeito {}.", EFFECTS[k].1) }
+            else { format!("Sons e aplicativo também saem com o efeito {}.", EFFECTS[k].1) };
+        switch_row(ui, p, "efeito-transmitir", "Aplicar efeito no que eu transmito", &desc, &mut self.m.cfg.cast_fx)
     }
 
     /// Som tocando agora: em que segundo do arquivo esta.

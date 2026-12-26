@@ -168,6 +168,13 @@ impl Effects {
         };
     }
     /// `kind` = indice em `EFFECTS`; `amount` 0..1 = forca.
+    /// Para som transmitido, que pode faltar (`sound` = false): a cauda do efeito continua ate o silencio.
+    /// Devolve se ainda ha o que tocar.
+    pub fn cast(&mut self, f: &mut [f32; HOP], sound: bool, kind: u32, amount: f32) -> bool {
+        if !sound { f.fill(0.); }
+        self.process(f, kind, amount);
+        sound || f.iter().any(|v| v.abs() > 1e-5)
+    }
     pub fn process(&mut self, f: &mut [f32; HOP], kind: u32, amount: f32) {
         let kind = if (kind as usize) < EFFECTS.len() { kind } else { 0 };
         if self.cur == 0 && kind == 0 { return; }

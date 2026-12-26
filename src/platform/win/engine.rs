@@ -910,6 +910,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
     let mut ear: Option<Ear> = None;
     let mut mixer = Mixer::new();
     let (mut tone, mut fx, mut gate) = (Timbre::new(), Effects::new(), Gate::default());
+    let mut app_fx = Effects::new();
     let (mut pads, mut pbuf): (Option<App>, _) = (None, [0f32; HOP]);
     let (mut mic, mut out, mut refr, mut app): (Option<Mic>, Option<Out>, Option<Reference>, Option<App>) = (None, None, None, None);
     let (mut abuf, mut load) = ([0f32; HOP], 0f32);
@@ -983,9 +984,11 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                     loop { let k = a.rx.pop(&mut abuf); if k == 0 { break } a.fifo.push(&abuf[..k]) }
                     // `false` também cobre o fade final: só vira None quando o quadro já é silêncio puro.
                     let sound = a.fifo.pull(&mut abuf) || abuf.iter().any(|v| *v != 0.);
+                    let sound = app_fx.cast(&mut abuf, sound, s.cast(), getf(&s.effect_amount));
                     mixer.process_with(f, s.voice_gain(), sound.then_some(&abuf), gain, pads);
                     if ui { setf(&s.app_level, rms(&abuf) * gain) }
                 } else {
+                    app_fx.cast(&mut abuf, false, 0, 0.); // o proximo app comeca limpo
                     mixer.process_with(f, s.voice_gain(), None, gain, pads);
                     if ui { setf(&s.app_level, 0.) }
                 }
@@ -2044,6 +2047,20 @@ mod tests {
         s.effect.store(1, Relaxed);
         take(150);
         let deep = take(2000);
+        // O efeito so chega aos sons com o botao ligado: Grave a 60% desce 700 Hz para uns 549.
+        s.muted.store(1, Relaxed);
+        e.sound(super::super::sounds::Cmd::Play { pad: crate::sons::Pad { id: 2, file: "som-tom.wav".into(), ..Default::default() }, call: true });
+        let hz = |v: &[f32]| v.windows(2).filter(|w| w[0] < 0. && w[1] >= 0.).count() as f32 / (v.len() as f32 / 48_000.);
+        take(700);
+        let plain = hz(&take(1500));
+        s.cast_fx.store(1, Relaxed);
+        take(400);
+        let low = take(1500);
+        s.cast_fx.store(0, Relaxed);
+        take(400);
+        let again = hz(&take(1000));
+        println!("som sem o botao {plain:.0} Hz, com {:.0} Hz (rms {:.4}), desligado {again:.0} Hz", hz(&low), rms(&low));
+        assert!((plain - 700.).abs() < 5. && (again - 700.).abs() < 5. && (hz(&low) - 549.).abs() < 25. && rms(&low) > 0.05);
         println!("voz {:.4}, muda {:.6}, tom {:.4}, parado {:.6}, voz de volta {:.4}, com efeito {:.4}", rms(&voice), rms(&mute), rms(&tone), rms(&after), rms(&back), rms(&deep));
         report("com som e efeito", s);
         // Continuidade: um seno de 700 Hz não pula mais que isto entre duas amostras.

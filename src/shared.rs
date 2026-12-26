@@ -50,6 +50,8 @@ pub struct Shared {
     /// ouvir a propria voz ao vivo: a janela pede (0/1); o motor responde 0 = desligado, 1 = tocando, 2 = nao deu
     pub listen: AtomicU32,
     pub listen_state: AtomicU32,
+    /// 1 = o efeito vale tambem para os sons e o aplicativo transmitidos
+    pub cast_fx: AtomicU32,
 }
 pub const PLAYING: usize = 8;
 #[repr(u32)]
@@ -76,11 +78,14 @@ impl Shared {
         self.tone.store(crate::dsp::timbre::index_of(&c.tone), Relaxed);
         for (a, v) in self.tone_eq.iter().zip([c.tone_low, c.tone_clear, c.tone_air]) { setf(a, v); }
         self.duck.store(c.duck as u32, Relaxed);
+        self.cast_fx.store(c.cast_fx as u32, Relaxed);
         setf(&self.pads_volume, c.pads_volume);
         setf(&self.pads_monitor, c.pads_monitor);
     }
     /// O timbre pronto para `Timbre::process`.
     pub fn tone(&self) -> (u32, [f32; 3]) { (self.tone.load(Relaxed), std::array::from_fn(|i| getf(&self.tone_eq[i]))) }
+    /// Efeito dos sons e do aplicativo transmitidos; 0 = nenhum.
+    pub fn cast(&self) -> u32 { if self.cast_fx.load(Relaxed) != 0 { self.effect.load(Relaxed) } else { 0 } }
     /// Volume da voz pronto para usar: 0,5 a 4 (+12 dB). Zero (memoria recem-criada) ou lixo valem 1.
     pub fn voice_gain(&self) -> f32 {
         let v = getf(&self.voice_volume);
