@@ -34,9 +34,9 @@ impl Fake {
     }
     pub fn lists(&self) -> Lists {
         let mics = if self.is("nomic") { vec![] } else { vec![
-            Device { id: "a".into(), name: "Microfone (HyperX QuadCast S)".into(), is_default: true },
-            Device { id: "b".into(), name: "Microfone (HD Pro Webcam C920)".into(), is_default: false },
-            Device { id: "c".into(), name: "Conjunto de microfones (Tecnologia Intel Smart Sound para microfones digitais)".into(), is_default: false },
+            Device { id: "a".into(), name: "Microfone (HyperX QuadCast S)".into(), is_default: true, wireless: self.is("semfio") },
+            Device { id: "b".into(), name: "Microfone (HD Pro Webcam C920)".into(), is_default: false, wireless: false },
+            Device { id: "c".into(), name: "Conjunto de microfones (Tecnologia Intel Smart Sound para microfones digitais)".into(), is_default: false, wireless: false },
         ] };
         let apps = [("Spotify.exe", "Spotify", true), ("chrome.exe", "Google Chrome", true), ("vlc.exe", "VLC media player", false)]
             .iter().enumerate().map(|(i, a)| AppInfo { exe: a.0.into(), title: a.1.into(), pid: i as u32 + 10, playing: a.2 }).collect();

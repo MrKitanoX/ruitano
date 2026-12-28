@@ -158,7 +158,9 @@ impl Volume {
         let want = if talks { ((e - l + 38.) / 8.).clamp(0., 1.) } else { 0. };
         if want >= self.open { self.open = want; self.wait = 30; } else if self.wait > 0 { self.wait -= 1; } else { self.open = (self.open - 0.025).max(want); }
         let db = (STEADY - l).clamp(DOWN, (MOST - 2. * (FAINT - l).max(0.)).max(0.));
-        10f32.powf(if db > 0. { db * self.open } else { db } / 20.)
+        // o fim da frase, que quase sempre cai, sobe um pouco mais; o que ja e quase pausa nao
+        let lift = self.open * ((l - 4. - self.env) * 0.5).clamp(0., 5.) * ((self.env - l + 30.) / 8.).clamp(0., 1.);
+        10f32.powf((if db > 0. { db * self.open } else { db } + lift) / 20.)
     }
     /// O pico do quadro inteiro decide a reducao, que entra em rampa de 5 ms: nada de mexer no ganho a cada ciclo.
     fn peaks(&mut self, x: &[f32; HOP], goal: f32) {

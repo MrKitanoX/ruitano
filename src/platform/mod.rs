@@ -1,5 +1,5 @@
 #[derive(Clone, Debug, PartialEq)]
-pub struct Device { pub id: String, pub name: String, pub is_default: bool }
+pub struct Device { pub id: String, pub name: String, pub is_default: bool, /** Bluetooth: com o microfone aberto, o fone inteiro toca com som de telefone */ pub wireless: bool }
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppInfo { pub exe: String, pub title: String, pub pid: u32, pub playing: bool }
 #[derive(Clone, Debug, PartialEq)]

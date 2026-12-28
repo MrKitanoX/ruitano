@@ -65,6 +65,8 @@ pub struct Shared {
     pub clipped: AtomicU32,
     /// motor -> UI: o microfone escolhido sumiu e o padrao do Windows esta no lugar dele
     pub other_mic: AtomicU32,
+    /// amaciar P e S
+    pub soft_s: AtomicU32,
 }
 /// A lista de teclas nao pode ser lida ainda: com apertar para falar ligado, o microfone espera fechado.
 pub const NO_KEY: u32 = u32::MAX;
@@ -95,6 +97,7 @@ impl Shared {
         self.auto_volume.store(c.auto_volume as u32, Relaxed);
         self.push_talk.store(c.push_talk as u32, Relaxed);
         for (a, v) in self.my_voice.iter().zip(c.my_voice) { setf(a, v); }
+        self.soft_s.store(c.soft_s as u32, Relaxed);
         self.duck.store(c.duck as u32, Relaxed);
         self.cast_fx.store(c.cast_fx as u32, Relaxed);
         setf(&self.pads_volume, c.pads_volume);

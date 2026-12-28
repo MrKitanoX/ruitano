@@ -86,7 +86,7 @@ fn import_to(from: &Path, first: u32, have: &[Pad], dir: &Path) -> io::Result<Re
     board.pads.truncate(MAX_PADS.saturating_sub(have.len()));
     std::fs::create_dir_all(dir)?;
     let mut made = vec![];
-    let mut go = || -> io::Result<()> {
+    let go = || -> io::Result<()> {
         let mut got: std::collections::HashMap<String, String> = Default::default();
         for f in head.files {
             // De quem e o arquivo; o nome novo sai daqui, nunca do que esta escrito na copia.

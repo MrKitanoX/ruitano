@@ -67,7 +67,7 @@ fn hardware_id(devnode: &str) -> String {
 enum Kind { Real, Own, VbCable, OtherVirtual }
 
 #[derive(Clone, Debug)]
-struct Endpoint { id: String, name: String, node: String, form: u32, kind: Kind }
+struct Endpoint { id: String, name: String, node: String, form: u32, kind: Kind, wireless: bool }
 
 /// Tudo em `fold`. `hw` vem do driver; os nomes são a segunda pista.
 fn classify(name: &str, adapter: &str, bus: &str, hw: &str) -> Kind {
@@ -92,7 +92,7 @@ fn endpoints_in(en: &IMMDeviceEnumerator, flow: EDataFlow, state: DEVICE_STATE) 
             let (bus, adapter) = (fold(&prop(&s, &K_ENUMERATOR)), fold(&prop(&s, &K_ADAPTER)));
             let hw = if bus == "root" { hardware_id(&node) } else { String::new() };
             let kind = classify(&fold(&name), &adapter, &bus, &hw);
-            v.push(Endpoint { id, name, node, form: prop(&s, &K_FORM).parse().unwrap_or(10), kind });
+            v.push(Endpoint { wireless: bus.starts_with("bth"), id, name, node, form: prop(&s, &K_FORM).parse().unwrap_or(10), kind });
         }
         Ok(v)
     }
@@ -163,6 +163,27 @@ pub fn rename_cable(ours: bool) -> bool {
     go().unwrap_or(false)
 }
 
+/// Volume do microfone no Windows, em dB. Só a pedido da pessoa, por um botão.
+fn mic_volume(id: Option<&str>) -> Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
+    let en = enumerator()?;
+    let id = match id { Some(i) => i.to_string(), None => scan(&en)?.mics.into_iter().find(|m| m.is_default).map(|m| m.id).ok_or(windows::Win32::Foundation::E_FAIL)? };
+    unsafe { open_device(&en, &id)?.Activate(CLSCTX_ALL, None) }
+}
+/// Move o volume do microfone `db` para cima ou para baixo, dentro do que ele aceita. Devolve quanto andou de verdade:
+/// é o que desfaz.
+pub fn mic_volume_step(id: Option<&str>, db: f32) -> Option<f32> {
+    let _c = Com::new();
+    let go = || -> Result<f32> { unsafe {
+        let v = mic_volume(id)?;
+        let (mut lo, mut hi, mut step) = (0f32, 0f32, 0f32);
+        v.GetVolumeRange(&mut lo, &mut hi, &mut step)?;
+        let was = v.GetMasterVolumeLevel()?;
+        v.SetMasterVolumeLevel((was + db).clamp(lo.max(was.min(-30.)), hi), std::ptr::null())?;
+        Ok(v.GetMasterVolumeLevel()? - was)
+    } };
+    go().ok().filter(|d| d.abs() > 0.2)
+}
+
 /// Cabo utilizável = saída E microfone ativos do mesmo driver.
 fn pick_cable(render: &[Endpoint], capture: &[Endpoint]) -> Option<Cable> {
     let mut best: Option<(u32, Cable)> = None;
@@ -190,7 +211,7 @@ fn pick_mics(capture: &[Endpoint], defaults: [Option<String>; 2]) -> Vec<Device>
     let by_id = |id: &Option<String>| real.iter().position(|e| Some(&e.id) == id.as_ref());
     // EndpointFormFactor: 4 = microfone, 5 = headset, 6 = handset.
     let def = by_id(&defaults[0]).or_else(|| by_id(&defaults[1])).or_else(|| real.iter().position(|e| (4..=6).contains(&e.form))).unwrap_or(0);
-    real.iter().enumerate().map(|(i, e)| Device { id: e.id.clone(), name: e.name.clone(), is_default: i == def }).collect()
+    real.iter().enumerate().map(|(i, e)| Device { id: e.id.clone(), name: e.name.clone(), is_default: i == def, wireless: e.wireless }).collect()
 }
 
 /// Cabo instalado que não funciona porque alguém desativou um dos lados no Windows: (nome, é a saída?).
@@ -246,7 +267,7 @@ mod tests {
     use super::*;
     fn ep(id: &str, name: &str, node: &str, form: u32, bus: &str, hw: &str) -> Endpoint {
         let ad = name.split_once('(').map_or("", |x| x.1).trim_end_matches(')');
-        Endpoint { id: id.into(), name: name.into(), node: node.into(), form, kind: classify(&fold(name), &fold(ad), bus, hw) }
+        Endpoint { wireless: bus.starts_with("bth"), id: id.into(), name: name.into(), node: node.into(), form, kind: classify(&fold(name), &fold(ad), bus, hw) }
     }
     #[test]
     fn classifica() {

@@ -1,7 +1,7 @@
 //! Dados de mentira para desenvolver e fotografar a janela no Linux.
 use super::*;
 pub fn list_mics() -> Vec<Device> {
-    vec![Device { id: "a".into(), name: "Microfone (HyperX QuadCast)".into(), is_default: true }, Device { id: "b".into(), name: "Microfone (Webcam C920)".into(), is_default: false }]
+    vec![Device { id: "a".into(), name: "Microfone (HyperX QuadCast)".into(), is_default: true, wireless: false }, Device { id: "b".into(), name: "Microfone (Webcam C920)".into(), is_default: false, wireless: false }]
 }
 pub fn list_apps() -> Vec<AppInfo> {
     [("Spotify.exe", "Spotify", true), ("chrome.exe", "Google Chrome", true), ("vlc.exe", "VLC", false)].iter().enumerate().map(|(i, a)| AppInfo { exe: a.0.into(), title: a.1.into(), pid: i as u32 + 10, playing: a.2 }).collect()

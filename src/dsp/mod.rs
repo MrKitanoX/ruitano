@@ -5,4 +5,5 @@ pub mod efeitos;
 pub mod garganta;
 pub mod mix;
 pub mod ring;
+pub mod suave;
 pub mod timbre;

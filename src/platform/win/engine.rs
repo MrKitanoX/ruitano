@@ -11,7 +11,7 @@
 use super::apps::AppCapture;
 use super::devices::{enumerator, open_device, scan, Com, Snapshot};
 use crate::config::Config;
-use crate::dsp::{aec::{self, EchoCanceller}, denoise::{self, Denoiser}, efeitos::Effects, mix::{DriftFifo, Gate, Mixer}, ring::{ring, RingRx, RingTx}, timbre::Timbre};
+use crate::dsp::{aec::{self, EchoCanceller}, denoise::{self, Denoiser}, efeitos::Effects, mix::{DriftFifo, Gate, Mixer}, ring::{ring, RingRx, RingTx}, suave::Soft, timbre::Timbre};
 use crate::shared::{getf, setf, Shared, Status};
 use crate::HOP;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::*};
@@ -682,11 +682,12 @@ impl Voice {
 }
 
 /// O que a call faz com a voz depois do filtro: timbre, efeito, volume e limitador, com os ajustes daquele instante.
-struct Finish { tone: Timbre, fx: Effects, loud: Mixer }
+struct Finish { soft: Soft, tone: Timbre, fx: Effects, loud: Mixer }
 impl Finish {
-    fn new() -> Self { Self { tone: Timbre::new(), fx: Effects::new(), loud: Mixer::new() } }
+    fn new() -> Self { Self { soft: Soft::new(), tone: Timbre::new(), fx: Effects::new(), loud: Mixer::new() } }
     fn process(&mut self, f: &mut [f32; HOP], s: &Shared) {
         let (p, eq) = s.tone();
+        self.soft.process(f, s.soft_s.load(Relaxed) != 0);
         self.tone.process(f, p, eq);
         self.fx.set_mine(s.mine());
         self.fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
@@ -938,6 +939,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
     let mut ear: Option<Ear> = None;
     let mut mixer = Mixer::new();
     let (mut tone, mut fx, mut gate) = (Timbre::new(), Effects::new(), Gate::default());
+    let mut soft = Soft::new();
     let mut app_fx = Effects::new();
     let mut hold = Hold::default();
     let (mut pads, mut pbuf): (Option<App>, _) = (None, [0f32; HOP]);
@@ -1001,6 +1003,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                 #[cfg(test)]
                 tests::live(f);
                 let (p, eq) = s.tone();
+                soft.process(f, s.soft_s.load(Relaxed) != 0);
                 tone.process(f, p, eq);
                 fx.set_mine(s.mine());
                 fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
