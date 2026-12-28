@@ -116,7 +116,7 @@ impl App {
         self.test_ui(ui, p, false);
         line(ui, p);
         ui.add_space(12.0);
-        text(ui, "O efeito entra depois do filtro de ruído e só muda a sua voz. Os sons e os aplicativos que você transmite passam sem ele.", theme::body(12.5), p.text2, 3);
+        text(ui, if self.m.cfg.cast_fx { "O efeito entra depois do filtro de ruído. Ele também muda os sons e o aplicativo que você transmite; dá para desligar isso em Transmitir." } else { "O efeito entra depois do filtro de ruído e só muda a sua voz. Para mudar também os sons e o aplicativo, ligue em Transmitir." }, theme::body(12.5), p.text2, 3);
         if changed { self.m.changed(); }
     }
 

@@ -111,6 +111,8 @@ pub(super) struct Ctl {
     refr: Port<Reference>,
     app: Port<App>,
     pub pads: Port<App>,
+    /// O tocador está aberto e já entregou `pads`.
+    pub casting: AtomicBool,
     /// "Testar minha voz": gravação em curso, e a completa de volta para o supervisor.
     take: Port<Box<Take>>,
     /// "Ouvir ao vivo": por onde a voz pronta vai para o fone.
@@ -122,7 +124,7 @@ impl Ctl {
     pub fn new() -> Result<Self> {
         Ok(Self {
             stop: AtomicBool::new(false), notify: Ev::auto()?, devices_changed: AtomicBool::new(false), wake_audio: Ev::auto()?,
-            quit_audio: AtomicBool::new(false), mic: Port::new(), out: Port::new(), refr: Port::new(), app: Port::new(), pads: Port::new(), take: Port::new(), ear: Port::new(), take_done: Slot::new(),
+            quit_audio: AtomicBool::new(false), mic: Port::new(), out: Port::new(), refr: Port::new(), app: Port::new(), pads: Port::new(), casting: AtomicBool::new(false), take: Port::new(), ear: Port::new(), take_done: Slot::new(),
         })
     }
 }
@@ -1145,6 +1147,8 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
         let ui = v_open(s);
         // Sem microfone virtual e sem janela ninguém ouve nem vê: solta o microfone.
         let run = cable.is_some() || ui;
+        #[cfg(test)]
+        let run = run && !tests::UNPLUGGED.load(Relaxed);
         let chosen = v.mics.iter().find(|d| Some(&d.id) == cfg.mic_id.as_ref()).or_else(|| v.mics.iter().find(|d| d.is_default));
         let want_mic = chosen.filter(|_| run).map(|d| d.id.clone());
         if want_mic.is_some() {
@@ -1207,12 +1211,14 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
             s.engine_beat.fetch_add(1, Relaxed);
             for a in [&s.mic_level, &s.out_level, &s.app_level, &s.load] { setf(a, 0.) }
             // Parado há um tempo: encerra a thread e devolve a memória do modelo.
-            if audio.is_some() && idle_since.elapsed() > Duration::from_secs(10) { audio = None }
+            // Com sons tocando ela fica: é dona da ligação deles com a call, e o tocador só a entrega uma vez.
+            if audio.is_some() && idle_since.elapsed() > Duration::from_secs(10) && !c.casting.load(Acquire) { audio = None }
         }
         let st = if snap.is_none() { Status::Error }
             else if cable.is_none() { Status::NoCable }
             else if blocked || mic_err == Some(E_ACCESSDENIED) { Status::MicBlocked }
             else if v.mics.is_empty() || mic_err == Some(AUDCLNT_E_DEVICE_INVALIDATED) { Status::NoMic }
+            else if mic_err == Some(AUDCLNT_E_DEVICE_IN_USE) { Status::MicBusy }
             else if mic_err.is_some() || out_err { Status::Error }
             else if mic.is_none() || out.is_none() { Status::Starting } // reconectando
             else if s.enabled.load(Relaxed) == 0 { Status::Bypass }
@@ -1797,6 +1803,8 @@ mod tests {
             (h, n)
         }
     }
+    /// Finge que o microfone foi desligado da tomada.
+    pub static UNPLUGGED: AtomicBool = AtomicBool::new(false);
     fn setup(null: bool, ui: bool, echo: bool) -> &'static Shared {
         if null { std::env::set_var("NITIDO_OUT", "null") } else { std::env::remove_var("NITIDO_OUT") }
         let s = crate::shared::open();
@@ -2013,6 +2021,38 @@ mod tests {
         }
         println!("gravado {:.1} s, rms {:.4} (enviado {:.4}); pior semelhança {worst:.4}; atraso no trecho {:?}; descontinuidades {breaks}, falhas {glitches}", rec.len() as f32 / 48_000., rms(&rec), rms(&live[from..]), (lags.iter().min(), lags.iter().max()));
         assert!(rms(&rec) > 0.01 && worst > 0.98 && glitches == 0 && breaks == 0);
+    }
+    /// O microfone some por mais de 10 s no meio de um som: quando volta, o som ainda chega à call.
+    #[test]
+    #[ignore = "usa o microfone real como relógio"]
+    fn hw_som_continua_sem_mic() {
+        let _g = ONE.lock();
+        let s = setup(true, true, false);
+        setf(&s.pads_volume, 1.); setf(&s.pads_monitor, 0.);
+        let p = crate::sons::dir();
+        std::fs::create_dir_all(&p).unwrap();
+        let mut w = hound::WavWriter::create(p.join("som-longo.wav"), hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }).unwrap();
+        for i in 0..48_000 * 40 { w.write_sample(((i as f64 / 48_000. * 700. * std::f64::consts::TAU).sin() * 6_553.) as i16).unwrap() }
+        w.finalize().unwrap();
+        *SYNTH.lock().unwrap() = Some((0, vec![]));
+        let e = Engine::start(s);
+        wait(s, Status::Running);
+        s.muted.store(1, Relaxed);
+        e.sound(super::super::sounds::Cmd::Play { pad: crate::sons::Pad { id: 1, file: "som-longo.wav".into(), ..Default::default() }, call: true });
+        let take = |ms: u64| { MIXED.lock().unwrap().clear(); std::thread::sleep(Duration::from_millis(ms)); MIXED.lock().unwrap().clone() };
+        take(1500);
+        let before = rms(&take(1000));
+        UNPLUGGED.store(true, Relaxed);
+        std::thread::sleep(Duration::from_secs(14));
+        UNPLUGGED.store(false, Relaxed);
+        wait(s, Status::Running);
+        take(1500);
+        let after = rms(&take(1000));
+        println!("som antes {before:.4}, depois de 14 s sem microfone {after:.4}");
+        s.muted.store(0, Relaxed);
+        drop(e);
+        *SYNTH.lock().unwrap() = None;
+        assert!(before > 0.1 && (after - before).abs() < 0.01);
     }
     /// Voz sintética, mudo e um som do usuário, no motor inteiro: a saída é descartada e nada toca no fone.
     #[test]

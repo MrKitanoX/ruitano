@@ -2,7 +2,7 @@
 //! rele quando ela avisa. Audio e foto sao copias: mover ou apagar o arquivo original nao estraga nada.
 use crate::dsp::efeitos::EFFECTS;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Lado da foto guardada (quadrada, RGBA com alfa pre-multiplicado, sem cabecalho).
 pub const PHOTO: usize = 192;
@@ -59,7 +59,10 @@ pub const ACTS: [(Act, &str, &str); 4] = [
 ];
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Board { pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32> }
+pub struct Board { pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32>, #[serde(skip)] pub disk: Disk }
+/// De onde a lista veio. So uma lista lida por inteiro pode dizer que arquivo da pasta esta sobrando.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Disk { /** ainda nao havia lista */ #[default] New, Whole, /** existe, mas outro programa a segurava: nao gravar por cima */ Unread }
 
 pub fn dir() -> PathBuf { crate::config::Config::path().with_file_name("sons") }
 fn path() -> PathBuf { crate::config::Config::path().with_file_name("sons.json") }
@@ -68,12 +71,28 @@ pub fn inside(name: &str) -> Option<PathBuf> {
     let plain = !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != "..";
     plain.then(|| dir().join(name))
 }
+/// Os arquivos do programa na pasta `sons` ao lado da lista: (nome, caminho).
+fn files(at: &Path) -> impl Iterator<Item = (String, PathBuf)> {
+    std::fs::read_dir(at.with_file_name("sons")).into_iter().flatten().flatten().map(|f| (f.file_name().to_string_lossy().into_owned(), f.path())).filter(|(n, _)| n.starts_with("som-") || n.starts_with("foto-"))
+}
 impl Board {
-    pub fn load() -> Self {
-        let Ok(b) = std::fs::read(path()) else { return Self::default() };
-        let mut v: Self = match serde_json::from_slice(&b) {
-            Ok(v) => v,
-            Err(_) => { let _ = std::fs::copy(path(), path().with_extension("ruim")); return Self::default() } // nunca perde o que havia
+    /// Antivirus ou backup podem segurar o arquivo: espera ate 1 s.
+    pub fn load() -> Self { Self::load_at(&path(), true) }
+    /// Mais uma tentativa depois de `Disk::Unread`, sem esperar.
+    pub fn again() -> Self { Self::load_at(&path(), false) }
+    fn load_at(at: &Path, wait: bool) -> Self {
+        let read = |p: &Path| if wait { crate::config::retry(|| std::fs::read(p)) } else { std::fs::read(p) };
+        let parse = |b: Vec<u8>| serde_json::from_slice::<Self>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).ok().map(|v| Self { disk: Disk::Whole, ..v });
+        // Sumiu ou estragou: vale a copia da ultima lista gravada.
+        let copy = || read(&at.with_extension("bak")).ok().and_then(parse).unwrap_or_default();
+        let mut v = match read(at) {
+            Ok(b) => parse(b).unwrap_or_else(|| {
+                let bad = at.with_extension("ruim");
+                if !bad.exists() { let _ = std::fs::copy(at, bad); } // nunca perde o que havia
+                copy()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => copy(),
+            Err(_) => Self { disk: Disk::Unread, ..Self::default() },
         };
         v.pads.retain(|p| p.id != 0 && inside(&p.file).is_some());
         v.pads.truncate(MAX_PADS);
@@ -82,20 +101,35 @@ impl Board {
             (p.volume, p.level, p.secs) = (ok(p.volume, 2., 1.), ok(p.level, 8., 1.), ok(p.secs, 1e6, 0.));
             (p.start, p.end) = (ok(p.start, 1e6, 0.), ok(p.end, 1e6, 0.));
         }
-        v.next_id = v.next_id.max(v.pads.iter().map(|p| p.id).max().unwrap_or(0) + 1);
+        // Um numero novo nunca cai em cima de um arquivo que ja esta na pasta, mesmo sem a lista.
+        let used = files(at).filter_map(|(n, _)| n.split_once('-')?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()).filter(|n| *n < u32::MAX);
+        if let Some(m) = v.pads.iter().map(|p| p.id).chain(used).max() { v.next_id = v.next_id.max(m.saturating_add(1)); }
         v
     }
+    /// Junta o que foi feito enquanto a lista do disco nao podia ser lida.
+    pub fn join(mut self, new: Self) -> Self {
+        self.next_id = self.next_id.max(new.next_id);
+        self.pads.extend(new.pads);
+        for (a, b) in self.keys.iter_mut().zip(new.keys) { if b != 0 { *a = b } }
+        self.effect_keys.extend(new.effect_keys);
+        self
+    }
     /// Apaga da pasta o que nenhum som usa mais: excluidos com o arquivo ainda em uso, fotos trocadas.
-    pub fn sweep(&self) {
-        // lista ilegivel nao e lista vazia: nao apaga nada
-        if self.pads.is_empty() && path().with_extension("ruim").exists() { return }
-        for f in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
-            let n = f.file_name().to_string_lossy().into_owned();
-            let ours = n.starts_with("som-") || n.starts_with("foto-");
-            if ours && !self.pads.iter().any(|p| p.file == n || p.photo.as_deref() == Some(&n)) { let _ = std::fs::remove_file(f.path()); }
+    pub fn sweep(&self) { self.sweep_at(&path()) }
+    fn sweep_at(&self, at: &Path) {
+        // Lista que faltou, nao abriu ou ja estragou um dia nao prova que um arquivo sobrou: nao apaga nada.
+        if self.disk != Disk::Whole || at.with_extension("ruim").exists() { return }
+        for (n, f) in files(at) {
+            if !self.pads.iter().any(|p| p.file == n || p.photo.as_deref() == Some(&n)) { let _ = std::fs::remove_file(f); }
         }
     }
-    pub fn save(&self) -> std::io::Result<()> { crate::config::write_file(&path(), &serde_json::to_vec_pretty(self)?) }
+    pub fn save(&self) -> std::io::Result<()> { self.save_at(&path()) }
+    fn save_at(&self, at: &Path) -> std::io::Result<()> {
+        let b = serde_json::to_vec_pretty(self)?;
+        crate::config::write_file(at, &b)?;
+        let _ = crate::config::write_file(&at.with_extension("bak"), &b);
+        Ok(())
+    }
     pub fn pad(&self, id: u32) -> Option<&Pad> { self.pads.iter().find(|p| p.id == id) }
     /// Numero ou nome (sem diferenciar maiusculas), como vem da linha de comando.
     pub fn find(&self, s: &str) -> Option<&Pad> {
@@ -123,7 +157,7 @@ mod tests {
     }
     #[test]
     fn arquivo_e_busca() {
-        let b = Board { next_id: 2, keys: [0x2_0070, 0, 0, 0], effect_keys: [("robo".to_string(), 0x7E)].into(), pads: vec![Pad { id: 7, name: "Buzina".into(), file: "som-7.mp3".into(), volume: 9., key: 0x7C, ..Default::default() }, Pad { id: 8, file: "..\\fora.mp3".into(), ..Default::default() }] };
+        let b = Board { disk: Disk::Whole, next_id: 2, keys: [0x2_0070, 0, 0, 0], effect_keys: [("robo".to_string(), 0x7E)].into(), pads: vec![Pad { id: 7, name: "Buzina".into(), file: "som-7.mp3".into(), volume: 9., key: 0x7C, ..Default::default() }, Pad { id: 8, file: "..\\fora.mp3".into(), ..Default::default() }] };
         std::fs::create_dir_all(dir()).unwrap();
         b.save().unwrap();
         let r = Board::load();
@@ -131,9 +165,57 @@ mod tests {
         assert_eq!((r.find("BUZINA").unwrap().id, r.find("7").unwrap().id), (7, 7));
         assert_eq!((r.effect_key("robo"), r.effect_key("fina"), r.owner(0x7E).as_deref()), (0x7E, 0, Some("Robô")));
         assert_eq!((r.owner(0x7C).as_deref(), r.owner(0x2_0070).as_deref(), r.owner(0)), (Some("Buzina"), Some("Silenciar o microfone"), None));
-        std::fs::write(path(), "{estragado").unwrap();
-        assert_eq!(Board::load(), Board::default());
-        assert!(path().with_extension("ruim").exists());
-        let _ = std::fs::remove_file(path());
+        for e in ["json", "bak"] { let _ = std::fs::remove_file(path().with_extension(e)); }
+    }
+    /// A lista presa, sumida ou estragada nunca leva os sons junto.
+    #[test]
+    fn sons_nunca_somem() {
+        let d = std::env::temp_dir().join(format!("ruitano-lista-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sons")).unwrap();
+        let (at, som) = (d.join("sons.json"), |n: u32| d.join("sons").join(format!("som-{n}.mp3")));
+        let pad = |n: u32| Pad { id: n, file: format!("som-{n}.mp3"), ..Default::default() };
+        let all = || (1..=3).all(|n| som(n).exists());
+        for n in 1..=3 { std::fs::write(som(n), b"x").unwrap(); }
+        Board { pads: vec![pad(1), pad(2), pad(3)], ..Default::default() }.save_at(&at).unwrap();
+        #[cfg(windows)]
+        {
+            // presa por outro programa
+            use std::os::windows::fs::OpenOptionsExt;
+            let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&at).unwrap();
+            let mut b = Board::load_at(&at, false);
+            assert_eq!((b.disk, b.pads.len(), b.next_id), (Disk::Unread, 0, 4), "numero novo nao cai em cima dos antigos");
+            b.sweep_at(&at);
+            assert!(all());
+            drop(hold);
+            b.pads.push(pad(4));
+            b.keys[0] = 9;
+            let j = Board::load_at(&at, false).join(b);
+            assert_eq!((j.pads.iter().map(|p| p.id).collect::<Vec<_>>(), j.keys[0], j.disk), (vec![1, 2, 3, 4], 9, Disk::Whole));
+        }
+        // sumiu, ou estragou: volta pela copia
+        std::fs::remove_file(&at).unwrap();
+        let b = Board::load_at(&at, false);
+        b.sweep_at(&at);
+        assert!(b.pads.len() == 3 && all());
+        std::fs::write(&at, "{estragado").unwrap();
+        assert_eq!(Board::load_at(&at, false).pads.len(), 3);
+        assert_eq!(std::fs::read(at.with_extension("ruim")).unwrap(), b"{estragado");
+        // sem lista e sem copia: nada e apagado, nem depois de adicionar um som novo
+        std::fs::remove_file(at.with_extension("bak")).unwrap();
+        let mut b = Board::load_at(&at, false);
+        assert_eq!((b.pads.len(), b.next_id), (0, 4));
+        b.sweep_at(&at);
+        std::fs::write(som(4), b"x").unwrap();
+        b.pads.push(pad(4));
+        b.save_at(&at).unwrap();
+        Board::load_at(&at, false).sweep_at(&at);
+        assert!(all() && som(4).exists());
+        // lista boa: so o que sobrou de verdade sai
+        std::fs::remove_file(at.with_extension("ruim")).unwrap();
+        Board { pads: vec![pad(1)], ..Default::default() }.save_at(&at).unwrap();
+        Board::load_at(&at, false).sweep_at(&at);
+        assert!(som(1).exists() && !som(2).exists());
+        let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -197,6 +197,7 @@ impl App {
         }
         if on { text(ui, "Aperte no teclado ou no Stream Deck. Esc cancela.", theme::body(12.5), p.text2, 1); ui.add_space(8.0); }
         if let Some((_, t)) = self.pads.refused.as_ref().filter(|r| r.0 == s) { hint(ui, p, t); ui.add_space(8.0); }
+        else if !on && self.m.sh.key_bad(k) { hint(ui, p, &format!("{} não está funcionando: outro programa pegou essa tecla. Feche-o ou escolha outra.", sys::key_name(k))); ui.add_space(8.0); }
     }
 
     pub(super) fn cast_tab(&mut self, ui: &mut Ui, p: &Pal, h: &Hero, lists: &Lists) {
@@ -215,6 +216,7 @@ impl App {
         let b = Rect::from_min_size(pos2(r.right() - PAD - 92.0, r.center().y - 15.0), vec2(92.0, 34.0));
         if button(ui, Id::unique("adicionar"), b, if busy { "Lendo…" } else { "Adicionar" }, p.on, p.on_knob, p.on, p.focus) && !busy { self.pads.ask_files(ui.ctx(), None); }
         if let Some(t) = &self.pads.problem { hint(ui, p, t); ui.add_space(10.0); }
+        if self.m.board.disk == crate::sons::Disk::Unread { hint(ui, p, "Outro programa está segurando a sua lista de sons. Eles continuam guardados e voltam sozinhos."); ui.add_space(10.0); }
 
         if self.m.board.pads.is_empty() {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 112.0), Sense::hover());

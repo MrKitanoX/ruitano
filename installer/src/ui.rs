@@ -124,7 +124,7 @@ impl State {
     /// Áreas clicáveis na ordem do Tab.
     fn areas(&self) -> Vec<(Act, &'static str, D2D_RECT_F)> {
         let mut v = Vec::new();
-        if self.has_check() { v.push((Act::Check, "Apagar também minhas configurações", rect(M - 4.0, 175.0, M + 300.0, 207.0))); }
+        if self.has_check() { v.push((Act::Check, "Apagar também minhas configurações e meus sons", rect(M - 4.0, 175.0, M + 380.0, 207.0))); }
         let mut x = W - M;
         for (a, s) in self.buttons() {
             let w = (self.gfx.measure(s, &self.gfx.label, 400.0).0 + 40.0).max(104.0).round();
@@ -240,7 +240,7 @@ fn paint(s: &mut State, hwnd: HWND) -> windows::core::Result<()> {
                     color(p.line);
                     rt.DrawRoundedRectangle(&rr(rect(bx.left + 0.5, bx.top + 0.5, bx.right - 0.5, bx.bottom - 0.5), 4.0), &b, 1.0, None);
                 }
-                text(label, &s.gfx.body, M + 28.0, 180.5, 280.0, p.text);
+                text(label, &s.gfx.body, M + 28.0, 180.5, 350.0, p.text);
             } else {
                 let main = primary == Some(a);
                 let (bg, fg) = if main { (if hot || down { p.on_hover } else { p.on }, p.on_fg) } else { (if hot || down { p.hover } else { p.bg }, p.text) };

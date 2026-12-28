@@ -1,5 +1,5 @@
 //! Dados de mentira para desenvolver e fotografar a janela: NITIDO_FAKE=<cenario>. Nao toca na config nem no motor.
-//! Cenarios: 1, cabo-original, off, app, app-cable, browser, cable, blocked, nomic, mute, stopped, comm, silent, silent-cable, teste1 a teste4 (etapa parada), teste1-cable, sons, sons-toca, mudo, efeito. NITIDO_TAB=0 a 5. NITIDO_THEME=light|dark, NITIDO_ZOOM=1.5.
+//! Cenarios: 1, cabo-original, off, app, app-cable, browser, cable, blocked, nomic, mute, stopped, comm, silent, silent-cable, teste1 a teste4 (etapa parada), teste1-cable, sons, sons-toca, sons-tecla (atalho tomado), ocupado, mudo, efeito. NITIDO_TAB=0 a 5. NITIDO_THEME=light|dark, NITIDO_ZOOM=1.5.
 use super::state::Lists;
 use crate::{config::Config, platform::*, shared::{setf, Shared, Status}};
 use crate::sons::{Board, Pad, PHOTO};
@@ -25,7 +25,7 @@ impl Fake {
         let _ = std::fs::create_dir_all(crate::sons::dir());
         let _ = std::fs::write(crate::sons::dir().join("foto-1.rgba"), px);
         let names = [("Buzina", 2.4, 0x7C), ("Risada de fundo", 5.0, 0x2_0070), ("Por do sol, música inteira", 184.0, 0), ("Aplausos", 7.0, 0), ("Tambores", 3.0, 0)];
-        Board { next_id: 9, keys: [0x7D, 0, 0x3_0045, 0], effect_keys: [("robo".to_string(), 0x7E), ("monstro".to_string(), 0x7F)].into(), pads: names.into_iter().enumerate().map(|(i, n)| Pad { id: i as u32 + 1, name: n.0.into(), secs: n.1, key: n.2, file: "x.wav".into(), start: if i == 2 { 42.0 } else { 0.0 }, end: if i == 2 { 95.0 } else { 0.0 }, photo: (i == 2).then(|| "foto-1.rgba".into()), ..Default::default() }).collect() }
+        Board { disk: Default::default(), next_id: 9, keys: [0x7D, 0, 0x3_0045, 0], effect_keys: [("robo".to_string(), 0x7E), ("monstro".to_string(), 0x7F)].into(), pads: names.into_iter().enumerate().map(|(i, n)| Pad { id: i as u32 + 1, name: n.0.into(), secs: n.1, key: n.2, file: "x.wav".into(), start: if i == 2 { 42.0 } else { 0.0 }, end: if i == 2 { 95.0 } else { 0.0 }, photo: (i == 2).then(|| "foto-1.rgba".into()), ..Default::default() }).collect() }
     }
     pub fn lists(&self) -> Lists {
         let mics = if self.is("nomic") { vec![] } else { vec![
@@ -39,11 +39,12 @@ impl Fake {
             cable: Some(CableInfo { installed: !self.no_cable(), renamed: Some(!self.is("cabo-original")), mic_name: if self.is("cabo-original") { "CABLE Output (VB-Audio Virtual Cable)" } else { "RUITANO Microfone (VB-Audio Virtual Cable)" }.into(), is_default_output: self.is("mute") || self.is("comm"), only_comm: self.is("comm"), off: self.0.starts_with("offcable").then(|| ("RUITANO Entrada".into(), true)) }) }
     }
     pub fn feed(self, sh: &'static Shared) {
-        let st = match self.0.as_str() { _ if self.no_cable() => Status::NoCable, "off" => Status::Bypass, "blocked" => Status::MicBlocked, "nomic" => Status::NoMic, _ => Status::Running };
+        let st = match self.0.as_str() { _ if self.no_cable() => Status::NoCable, "off" => Status::Bypass, "blocked" => Status::MicBlocked, "nomic" => Status::NoMic, "ocupado" => Status::MicBusy, _ => Status::Running };
         sh.status.store(st as u32, Relaxed);
         setf(&sh.load, 0.5);
         if self.0.starts_with("app") || self.is("browser") { sh.app_state.store(2, Relaxed); }
         if self.is("mudo") { sh.muted.store(1, Relaxed); }
+        if self.is("sons-tecla") { sh.keys_bad[0].store(0x7D, Relaxed); }
         if self.is("sons-toca") { sh.playing[0].store(3, Relaxed); sh.playing_at[0].store(700, Relaxed); }
         if self.is("stopped") { return; }
         let silent = self.0.starts_with("silent");

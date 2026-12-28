@@ -6,7 +6,7 @@ use super::apps::{image_path, OwnedHandle};
 use crate::config::Config;
 use super::sounds::Cmd as Sound;
 use crate::dsp::efeitos;
-use crate::sons::{Act, Board, ACTS};
+use crate::sons::{Act, Board, Disk, ACTS};
 use crate::shared::{self, object_name, Shared, Status};
 use std::cell::{Cell, RefCell};
 use std::process::{Child, Command, Stdio};
@@ -241,15 +241,18 @@ struct Tray {
     menu_open: Cell<bool>,
     engine: RefCell<Option<super::engine::Engine>>,
     board: RefCell<Board>,
-    /// o que cada atalho registrado faz
-    keys: RefCell<Vec<(Ask, u32)>>,
+    keys: RefCell<Vec<Key>>,
 }
+/// Um atalho: o que faz, e se o Windows o entregou a nós. O número dele é a posição na lista.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Key { ask: Ask, n: u32, code: u32, ok: bool }
 
 fn tip_text(s: &Shared) -> &'static str {
     match Status::from_u32(s.status.load(Relaxed)) {
         Status::NoCable => "RUITANO: microfone virtual não encontrado",
         Status::NoMic => "RUITANO: nenhum microfone encontrado",
         Status::MicBlocked => "RUITANO: microfone bloqueado pelo Windows",
+        Status::MicBusy => "RUITANO: outro programa está usando o microfone",
         Status::Error => "RUITANO: erro no áudio, tentando de novo",
         _ if s.muted.load(Relaxed) != 0 => "RUITANO: microfone mudo",
         _ if s.enabled.load(Relaxed) == 0 => "RUITANO: filtro desligado",
@@ -304,6 +307,12 @@ impl Tray {
         drop(c);
         if !self.added.get() { self.add_icon(); }
         self.update_tip();
+        // A lista de sons e teclas estava presa por outro programa quando abrimos.
+        if self.board.borrow().disk == Disk::Unread {
+            let b = Board::again();
+            if b.disk != Disk::Unread { *self.board.borrow_mut() = b; self.bind(); }
+        }
+        self.retry_keys();
         // Com a janela aberta ela pode pedir para sair; fechada, acorda uma vez a cada 2 s.
         if self.fast.replace(Some(open)) != Some(open) {
             unsafe { SetCoalescableTimer(Some(self.hwnd.get()), TIMER, if open { 500 } else { 2000 }, None, if open { 100 } else { 1000 }); }
@@ -357,7 +366,9 @@ impl Tray {
         }
         self.menu_open.set(false);
     }
-    /// Teclas globais: valem com qualquer programa ou jogo na frente. As que outro programa já tomou ficam de fora.
+    fn take_key(&self, i: usize, code: u32) -> bool { unsafe { RegisterHotKey(Some(self.hwnd.get()), HOTKEY + i as i32, HOT_KEY_MODIFIERS(code >> 16) | MOD_NOREPEAT, code & 0xFFFF).is_ok() } }
+    /// Teclas globais: valem com qualquer programa ou jogo na frente. As que outro programa já tomou ficam na lista,
+    /// para tentar de novo e para a janela avisar.
     fn bind(&self) {
         let (b, mut keys, h) = (self.board.borrow(), self.keys.borrow_mut(), Some(self.hwnd.get()));
         unsafe {
@@ -365,9 +376,18 @@ impl Tray {
             keys.clear();
             let acts = b.keys.iter().zip(ACTS).map(|(k, a)| (*k, match a.0 { Act::Mute => Ask::Mute, Act::Stop => Ask::StopAll, Act::Effect => Ask::ToggleEffect, Act::Filter => Ask::Filter }, 0));
             for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
-                if RegisterHotKey(h, HOTKEY + keys.len() as i32, HOT_KEY_MODIFIERS(k >> 16) | MOD_NOREPEAT, k & 0xFFFF).is_ok() { keys.push((ask, n)); }
+                let ok = self.take_key(keys.len(), k);
+                keys.push(Key { ask, n, code: k, ok });
             }
         }
+        self.s.set_keys_bad(keys.iter().filter(|k| !k.ok).map(|k| k.code));
+    }
+    /// O outro programa pode ter fechado: tenta as que faltam.
+    fn retry_keys(&self) {
+        let mut keys = self.keys.borrow_mut();
+        let mut got = false;
+        for (i, k) in keys.iter_mut().enumerate().filter(|(_, k)| !k.ok) { k.ok = self.take_key(i, k.code); got |= k.ok; }
+        if got { self.s.set_keys_bad(keys.iter().filter(|k| !k.ok).map(|k| k.code)); }
     }
     fn sound(&self, c: Sound) { if let Some(e) = &*self.engine.borrow() { e.sound(c) } }
     fn ask(&self, a: usize, n: u32) {
@@ -475,7 +495,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_OPEN_UI => t.open_ui(),
         WM_ASK if wp.0 == Ask::Seek as usize => t.sound(Sound::Seek(lp.0 as u32, (lp.0 as i64 >> 32) as f32 / 1000.)),
         WM_ASK => t.ask(wp.0, lp.0 as u32),
-        WM_HOTKEY => { let k = t.keys.borrow().get((wp.0 as i32 - HOTKEY) as usize).copied(); if let Some((a, n)) = k { t.ask(a as usize, n) } }
+        WM_HOTKEY => { let k = t.keys.borrow().get((wp.0 as i32 - HOTKEY) as usize).copied(); if let Some(k) = k { t.ask(k.ask as usize, k.n) } }
         WM_COMMAND => t.command(wp.0 & 0xFFFF),
         WM_TIMER => t.tick(),
         WM_CLOSE => t.quit(),
@@ -520,6 +540,10 @@ fn ask_open_ui(s: &Shared) {
     if live_ui(s).is_none() { let _ = spawn_self("--ui"); }
 }
 
+/// O motor anterior caiu? Ele já contou quadros e ninguém pediu para sair. Quem estava mudo tem que continuar mudo:
+/// o microfone não pode abrir sozinho no meio da call. (Sem a janela aberta a memória some com ele, e volta zerada.)
+fn fell(s: &Shared) -> bool { s.quit.load(Acquire) == 0 && s.engine_beat.load(Relaxed) != 0 }
+
 /// Processo do motor: áudio + bandeja. Volta quando o usuário sai (ou já havia outro motor).
 pub fn run_engine(hidden: bool) {
     let s = shared::open();
@@ -527,10 +551,11 @@ pub fn run_engine(hidden: bool) {
         if !hidden { ask_open_ui(s); }
         return;
     };
+    let back = fell(s);
     s.quit.store(0, Release);
     super::update::clean();
     s.status.store(Status::Starting as u32, Relaxed);
-    s.muted.store(0, Relaxed);
+    if !back { s.muted.store(0, Relaxed); }
     repair_autostart();
     let mut cfg = Config::load();
     if cfg.autostart != autostart_enabled() { cfg.autostart = !cfg.autostart; let _ = cfg.save(); }
@@ -582,6 +607,37 @@ mod tests {
         assert!(v.unwrap().starts_with('"'));
     }
     #[test]
+    fn mudo_so_se_mantem_depois_de_queda() {
+        let s: Box<Shared> = Box::new(unsafe { std::mem::zeroed() });
+        assert!(!fell(&s), "primeira abertura");
+        s.engine_beat.store(9, Relaxed);
+        assert!(fell(&s), "caiu com a janela aberta");
+        s.quit.store(1, Relaxed);
+        assert!(!fell(&s), "saiu porque pediram");
+    }
+    /// Tecla tomada por outro programa: a janela fica sabendo, e ela volta quando o outro solta.
+    #[test]
+    fn tecla_tomada_avisa_e_volta() {
+        let s: &'static Shared = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+        let t = Tray::new(s);
+        // Ctrl+Alt+Shift+F23 e F24: ninguém usa. "O outro programa" é um registro com número diferente.
+        let (a, b) = (0x7_0086u32, 0x7_0087u32);
+        let other = |k: u32| unsafe { RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(k >> 16) | MOD_NOREPEAT, k & 0xFFFF) };
+        other(a).unwrap();
+        *t.board.borrow_mut() = Board { keys: [a, b, 0, 0], ..Default::default() };
+        t.bind();
+        assert!(s.key_bad(a) && !s.key_bad(b) && !s.key_bad(0));
+        assert!(t.keys.borrow()[1].ok && t.keys.borrow()[1].ask == Ask::StopAll, "a que falhou não troca a ordem das outras");
+        t.retry_keys();
+        assert!(s.key_bad(a));
+        unsafe { UnregisterHotKey(None, 1).unwrap(); }
+        t.retry_keys();
+        assert!(!s.key_bad(a) && t.keys.borrow()[0].ok);
+        t.board.borrow_mut().keys = [0; 4];
+        t.bind();
+        assert!(t.keys.borrow().is_empty());
+    }
+    #[test]
     fn tecla_de_cada_efeito() {
         let mut c = Config::default();
         let mut go = |a, n| { pick_effect(&mut c, a, n); if c.effect_on { efeitos::index_of(&c.effect) } else { 0 } };
@@ -616,7 +672,7 @@ mod tests {
             t.hwnd.set(h);
             SetWindowLongPtrW(h, GWLP_USERDATA, &*t as *const Tray as isize);
             t.bind();
-            assert_eq!(*t.keys.borrow(), [(Ask::Mute, 0)]);
+            assert_eq!(t.keys.borrow().iter().map(|k| (k.ask, k.n)).collect::<Vec<_>>(), [(Ask::Mute, 0)]);
             assert!(RegisterHotKey(None, 1, HOT_KEY_MODIFIERS(k >> 16), k & 0xFFFF).is_err(), "a tecla e nossa");
             let pump = || { let mut m = MSG::default(); while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } };
             let run = |a: &[&str]| { let r = from_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()); pump(); r };

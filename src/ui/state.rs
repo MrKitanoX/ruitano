@@ -1,7 +1,7 @@
 //! O que a janela sabe: config, memoria compartilhada, listas (lidas em outra thread) e historico do medidor.
 use super::{fake::Fake, sys};
 use crate::{config::Config, platform::{self, Ask, AppInfo, CableInfo, Device}, shared::{getf, Shared, Status}};
-use crate::sons::Board;
+use crate::sons::{Board, Disk};
 use egui::Context;
 use std::{sync::{atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
 
@@ -91,6 +91,7 @@ impl Model {
         let cfg = fake.as_ref().map_or_else(Config::load, |f| f.config());
         let (is_fake, board) = (fake.is_some(), fake.as_ref().map_or_else(Board::load, |f| f.board()));
         if !is_fake { board.sweep(); }
+        let board_retry = (board.disk == Disk::Unread).then(|| Instant::now() + Duration::from_secs(2));
         sh.apply(&cfg);
         let live = Arc::new(Live {
             hist: Mutex::new([(0, 0); COLS]), lists: Default::default(), visible: AtomicBool::new(true), stopped: AtomicBool::new(false), still: AtomicBool::new(false),
@@ -101,7 +102,7 @@ impl Model {
         { let (l, c, t, f) = (live.clone(), ctx.clone(), cmd.clone(), fake.clone()); std::thread::spawn(move || worker(l, c, rx, t, sh, f)); }
         { let (l, c, tx) = (live.clone(), ctx.clone(), cmd.clone()); std::thread::spawn(move || pulse(l, c, sh, tx)); }
         if let Some(f) = fake { f.feed(sh); }
-        Self { sh, gen: sh.config_gen.load(Relaxed), base: cfg.clone(), cfg, live, cmd, dirty: None, unsaved: None, autostart_want: None, board, board_dirty: None, board_retry: None, fake: is_fake }
+        Self { sh, gen: sh.config_gen.load(Relaxed), base: cfg.clone(), cfg, live, cmd, dirty: None, unsaved: None, autostart_want: None, board, board_dirty: None, board_retry, fake: is_fake }
     }
 
     /// Traz para a janela o que a bandeja mudou e grava o que a janela mudou.
@@ -147,6 +148,12 @@ impl Model {
         self.board_dirty = None;
         self.board_retry = None;
         if self.fake { return; }
+        if self.board.disk == Disk::Unread {
+            // a lista de verdade ainda esta presa: gravar agora apagaria os sons dela
+            let d = Board::again();
+            if d.disk == Disk::Unread { self.board_retry = Some(Instant::now() + Duration::from_secs(2)); return; }
+            self.board = d.join(std::mem::take(&mut self.board));
+        }
         if self.board.save().is_ok() { platform::send(Ask::Reload, 0); } else { self.board_retry = Some(Instant::now() + Duration::from_secs(5)); }
     }
     /// Vale na hora para o motor; o disco vem 300 ms depois da ultima mudanca.
@@ -175,7 +182,7 @@ impl Model {
             self.unsaved = Some((Instant::now() + Duration::from_secs(5 * n.min(6) as u64), n));
         }
     }
-    pub fn save_failed(&self) -> bool { self.unsaved.is_some() || self.board_retry.is_some() }
+    pub fn save_failed(&self) -> bool { self.unsaved.is_some() || (self.board_retry.is_some() && self.board.disk != Disk::Unread) }
     pub fn close(&mut self) {
         if self.dirty.is_some() || self.unsaved.is_some() { self.save(); }
         if self.board_dirty.is_some() || self.board_retry.is_some() { self.board_now(); }
@@ -247,7 +254,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
 fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>) {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
     let (mut beat, mut beat_at) = (sh.engine_beat.load(Relaxed), Instant::now());
-    let (mut sum, mut n, mut last_state) = (0.0f32, 0u32, [0u32; 18]);
+    let (mut sum, mut n, mut last_state) = (0.0f32, 0u32, [0u32; 19]);
     let mut pending = 0;
     let (mut ensured, mut zero_since) = (Instant::now(), Instant::now());
     let (mut vis, mut round, mut calm) = (true, 0u32, 0u32);
@@ -304,6 +311,7 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
             sh.config_gen.load(Relaxed), l.cpu.load(Relaxed), l.stopped.load(Relaxed) as u32, l.mute.load(Relaxed) as u32,
             still as u32, test, if (1..=3).contains(&test) { (getf(&sh.test_progress) * 120.0) as u32 } else { 0 },
             sh.muted.load(Relaxed), sh.effect.load(Relaxed), sh.listen.load(Relaxed), sh.listen_state.load(Relaxed),
+            sh.keys_bad.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),
             sh.playing.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),
             if l.watch.load(Relaxed) { sh.playing_at.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))) } else { 0 }];
         // sem foco (jogo em outro monitor), desenha metade das vezes

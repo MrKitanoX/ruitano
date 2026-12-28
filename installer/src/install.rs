@@ -278,7 +278,14 @@ pub fn uninstall(ctx: &Ctx, settings: bool, progress: Progress) -> Result<Remove
     del(&ctx.menu.join(LINK));
     for n in [app::EXE, "Ruitano.exe.novo", "Ruitano.exe.antigo", "Desinstalar.exe.novo", "Desinstalar.exe.antigo", "atalho.antigo"] { del(&ctx.dir.join(n)); }
     if settings {
-        for n in ["config.json", "config.tmp"] { del(&ctx.appdata.join(n)); }
+        for n in ["config.json", "config.tmp", "sons.json", "sons.bak", "sons.ruim", "sons.tmp"] { del(&ctx.appdata.join(n)); }
+        // As cópias dos sons e as fotos: só o que o programa criou.
+        let sons = ctx.appdata.join("sons");
+        for f in fs::read_dir(&sons).into_iter().flatten().flatten() {
+            let n = f.file_name();
+            if ["som-", "foto-"].iter().any(|p| n.to_string_lossy().starts_with(p)) { del(&f.path()); }
+        }
+        let _ = fs::remove_dir(&sons);
         let _ = fs::remove_dir(&ctx.appdata); // só se ficou vazia
     }
     remove_driver_files(ctx);

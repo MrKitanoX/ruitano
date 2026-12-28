@@ -52,14 +52,16 @@ pub struct Shared {
     pub listen_state: AtomicU32,
     /// 1 = o efeito vale tambem para os sons e o aplicativo transmitidos
     pub cast_fx: AtomicU32,
+    /// motor -> UI: teclas que outro programa ja tomou, no formato de `sons::Pad::key` (0 = vazio)
+    pub keys_bad: [AtomicU32; 16],
 }
 pub const PLAYING: usize = 8;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Status { Starting = 0, Running = 1, NoCable = 2, NoMic = 3, Error = 4, Bypass = 5, MicBlocked = 6 }
+pub enum Status { Starting = 0, Running = 1, NoCable = 2, NoMic = 3, Error = 4, Bypass = 5, MicBlocked = 6, /** outro programa pegou o microfone so para ele */ MicBusy = 7 }
 impl Status {
     pub fn from_u32(v: u32) -> Self {
-        match v { 1 => Self::Running, 2 => Self::NoCable, 3 => Self::NoMic, 4 => Self::Error, 5 => Self::Bypass, 6 => Self::MicBlocked, _ => Self::Starting }
+        match v { 1 => Self::Running, 2 => Self::NoCable, 3 => Self::NoMic, 4 => Self::Error, 5 => Self::Bypass, 6 => Self::MicBlocked, 7 => Self::MicBusy, _ => Self::Starting }
     }
 }
 pub const MAGIC: u32 = 0x4E49_5432;
@@ -82,6 +84,9 @@ impl Shared {
         setf(&self.pads_volume, c.pads_volume);
         setf(&self.pads_monitor, c.pads_monitor);
     }
+    /// Guarda as teclas que nao funcionam, para a janela avisar. Um atalho que falha calado engana: parece mudo e nao esta.
+    pub fn set_keys_bad(&self, v: impl Iterator<Item = u32>) { for (a, k) in self.keys_bad.iter().zip(v.chain(std::iter::repeat(0))) { a.store(k, Relaxed) } }
+    pub fn key_bad(&self, k: u32) -> bool { k != 0 && self.keys_bad.iter().any(|a| a.load(Relaxed) == k) }
     /// O timbre pronto para `Timbre::process`.
     pub fn tone(&self) -> (u32, [f32; 3]) { (self.tone.load(Relaxed), std::array::from_fn(|i| getf(&self.tone_eq[i]))) }
     /// Efeito dos sons e do aplicativo transmitidos; 0 = nenhum.

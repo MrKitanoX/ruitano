@@ -7,7 +7,7 @@ use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 pub struct Hero { title: &'static str, sub: &'static str, pub bg: Color32, pub fg: Color32, pub fg2: Color32, raw: Color32, meter: bool }
 
 struct Notice { title: &'static str, body: String, button: &'static str, act: Act }
-enum Act { Restart, Privacy, Sound, Comm, Recording, Cable }
+enum Act { Keys, Restart, Privacy, Sound, Comm, Recording, Cable }
 
 fn stem(exe: &str) -> &str { exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe) }
 fn meaning(v: u32) -> &'static str {
@@ -25,14 +25,17 @@ impl Model {
     /// (parado, bloqueado, sem mic, sem microfone virtual)
     pub(super) fn trouble(&self) -> (bool, bool, bool, bool) {
         let (l, s) = (self.lists(), self.status());
-        let stopped = self.live.stopped.load(Relaxed) || s == Status::Error;
+        let stopped = self.live.stopped.load(Relaxed) || matches!(s, Status::Error | Status::MicBusy);
         let blocked = l.blocked || s == Status::MicBlocked;
         (stopped, blocked, !blocked && (s == Status::NoMic || (l.ready && l.mics.is_empty())), s == Status::NoCable || l.cable.as_ref().is_some_and(|c| !c.installed))
     }
+    /// O motor esta vivo, mas o Windows nao entrega o som. Ele tenta sozinho: religar nao mudaria nada.
+    fn waiting(&self) -> bool { !self.live.stopped.load(Relaxed) && matches!(self.status(), Status::Error | Status::MicBusy) }
     pub fn hero(&self, p: &Pal) -> Hero {
         let (stopped, blocked, nomic, nocable) = self.trouble();
         let muted = self.sh.muted.load(Relaxed) != 0;
-        let (title, sub, good) = if stopped { ("Parado", "O microfone não está sendo processado.", false) }
+        let (title, sub, good) = if self.waiting() { if self.status() == Status::MicBusy { ("Microfone ocupado", "Outro programa está usando seu microfone.", false) } else { ("Sem áudio", "Tentando de novo.", false) } }
+            else if stopped { ("Parado", "O microfone não está sendo processado.", false) }
             else if blocked { ("Sem acesso", "O Windows não deixa usar o microfone.", false) }
             else if nomic { ("Sem microfone", "Nenhum microfone encontrado.", false) }
             else if nocable && self.lists().cable.as_ref().is_some_and(|c| c.off.is_some()) { ("Quase pronto", "O microfone virtual está desativado.", false) }
@@ -204,7 +207,10 @@ impl App {
     fn notices(&mut self, ui: &mut Ui, p: &Pal, lists: &Lists) {
         let (stopped, blocked, nomic, nocable) = self.m.trouble();
         let mut v = Vec::new();
-        if stopped {
+        if self.m.waiting() {
+            v.push(if self.m.status() == Status::MicBusy { Notice { title: "Outro programa está usando seu microfone", body: "Ninguém ouve você na call agora. Feche esse programa, ou desmarque “Permitir que aplicativos assumam controle exclusivo” nas propriedades do microfone, aba Avançado. O RUITANO volta sozinho.".into(), button: "Abrir painel de som", act: Act::Recording } }
+                else { Notice { title: "O Windows não está entregando o som", body: "Ninguém ouve você na call agora. O RUITANO tenta de novo sozinho. Se demorar, desconecte e conecte o microfone.".into(), button: "Ver entradas de som", act: Act::Sound } });
+        } else if stopped {
             v.push(Notice { title: "O RUITANO parou de funcionar", body: "Sem ele, ninguém ouve você na call.".into(), button: "Religar", act: Act::Restart });
         } else {
             if blocked { v.push(Notice { title: "Microfone bloqueado no Windows", body: "Ative “Acesso ao microfone” e “Permitir que aplicativos da área de trabalho acessem seu microfone”.".into(), button: "Abrir privacidade", act: Act::Privacy }); }
@@ -219,6 +225,8 @@ impl App {
                 v.push(Notice { title: "O som do PC está indo para o microfone virtual", body: "Você pode ficar sem ouvir o PC ou a call. No Windows, escolha seu fone ou caixa de som como saída padrão e de comunicações.".into(), button: "Escolher saída", act: Act::Sound });
             }
         }
+        let mute = self.m.board.keys[crate::sons::Act::Mute as usize];
+        if self.m.sh.key_bad(mute) { v.push(Notice { title: "A tecla de silenciar não funciona agora", body: format!("Outro programa pegou {}. Se você a apertar, seu microfone continua aberto.", sys::key_name(mute)), button: "Ver atalhos", act: Act::Keys }); }
         for (i, n) in v.into_iter().enumerate() {
             let w = ui.available_width();
             let t = galley(ui, n.title, theme::strong(14.5), p.warn_fg, w - PAD * 2.0, 2);
@@ -233,6 +241,7 @@ impl App {
             let br = Rect::from_min_size(pos2(r.left() + PAD, r.bottom() - 48.0), vec2(bw, 32.0));
             if button(ui, Id::unique(("aviso", n.title)), br, n.button, p.warn_fg, p.warn_bg, p.warn_fg, p.focus) {
                 match n.act {
+                    Act::Keys => self.go(Tab::Keys),
                     Act::Restart => self.m.restart_engine(),
                     Act::Privacy => sys::open_settings("ms-settings:privacy-microphone"),
                     Act::Sound => sys::open_settings("ms-settings:sound"),

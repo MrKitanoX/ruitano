@@ -288,10 +288,12 @@ fn beep(on: bool) -> Voice {
     Voice { id: 0, pad: Pad::default(), from: 0., rx, stop: Default::default(), eof: Arc::new(AtomicBool::new(true)), gain: 1., call: false, fade: 1., leaving: false, ready: true, frames: 0, since: Instant::now() }
 }
 
-/// Um quadro de cada som. `call` e `ear` são as duas misturas, já com os volumes gerais.
-fn blend(v: &mut Vec<Voice>, call: &mut [f32; HOP], ear: &mut [f32; HOP], (gc, ge): (f32, f32)) {
+/// Um quadro de cada som. `call` e `ear` são as duas misturas; `note` é o bipe do mudo, só do fone. `gc` e `ge` são os
+/// volumes dos sons da call em cada uma, e `gp` o de quem está só sendo ouvido antes.
+fn blend(v: &mut Vec<Voice>, call: &mut [f32; HOP], ear: &mut [f32; HOP], note: &mut [f32; HOP], (gc, ge, gp): (f32, f32, f32)) {
     call.fill(0.);
     ear.fill(0.);
+    note.fill(0.);
     v.retain_mut(|s| {
         let eof = s.eof.load(Acquire);
         // Espera ter 40 ms prontos, para não engasgar logo no começo.
@@ -302,8 +304,8 @@ fn blend(v: &mut Vec<Voice>, call: &mut [f32; HOP], ear: &mut [f32; HOP], (gc, g
             if s.leaving { s.fade = (s.fade - 1. / 960.).max(0.) }
             let x = x * s.gain * s.fade;
             if s.call { call[i] += x * gc }
-            // O bipe do mudo é aviso, não música: tem volume fixo.
-            ear[i] += x * if s.id == 0 { 1. } else if s.call { ge } else { ge.max(0.5) };
+            // O bipe do mudo é aviso, não música: tem volume fixo e nunca leva efeito.
+            if s.id == 0 { note[i] += x } else { ear[i] += x * if s.call { ge } else { gp } }
         }
         s.frames += 1;
         !(eof && n < HOP && s.rx.is_empty()) && !(s.leaving && s.fade <= 0.)
@@ -330,6 +332,26 @@ fn apply(v: &mut Vec<Voice>, c: Cmd) {
         Cmd::Beep(on) => { v.retain(|s| s.id != 0); v.push(beep(on)) }
     }
 }
+/// A mistura inteira: o efeito entra antes dos volumes gerais, senão o volume mudaria a distorção de Monstro, Rádio e
+/// Megafone, e o fone soaria diferente da call.
+struct Desk { fx: [Effects; 2], call: [f32; HOP], ear: [f32; HOP], note: [f32; HOP], /** já tocou algo desde a última limpeza */ used: bool }
+impl Desk {
+    fn new() -> Self { Self { fx: [Effects::new(), Effects::new()], call: [0.; HOP], ear: [0.; HOP], note: [0.; HOP], used: false } }
+    /// `gc`, `ge`: volume na call e no fone.
+    fn frame(&mut self, v: &mut Vec<Voice>, (gc, ge): (f32, f32), effect: u32, amount: f32) {
+        self.used |= !v.is_empty();
+        // O som ouvido antes de ir para a call toca mesmo com o fone no mudo.
+        let gp = ge.max(0.5);
+        let top = if v.iter().any(|x| x.id != 0 && !x.call) { gp } else { ge };
+        let of = |g: f32| if top > 0. { g / top } else { 0. };
+        blend(v, &mut self.call, &mut self.ear, &mut self.note, (1., of(ge), of(gp)));
+        for (f, x) in self.fx.iter_mut().zip([&mut self.call, &mut self.ear]) { f.process(x, effect, amount) }
+        for x in &mut self.call { *x *= gc }
+        for (x, n) in self.ear.iter_mut().zip(&self.note) { *x = *x * top + n }
+    }
+    /// Silêncio há um tempo: o próximo som não herda o tom médio do anterior.
+    fn rest(&mut self) { if std::mem::take(&mut self.used) { self.fx = [Effects::new(), Effects::new()] } }
+}
 fn publish(s: &Shared, v: &[Voice]) {
     let mut it = v.iter().filter(|s| s.id != 0 && !s.leaving);
     for (id, at) in s.playing.iter().zip(&s.playing_at) {
@@ -347,7 +369,9 @@ pub(super) fn player(s: &'static Shared, c: Arc<Ctl>, rx: mpsc::Receiver<Cmd>) {
         let mut v = Vec::new();
         apply(&mut v, first);
         if v.is_empty() { continue }
+        c.casting.store(true, Release);
         let _ = session(s, &c, &rx, &mut v);
+        c.casting.store(false, Release);
         c.pads.post(None);
         publish(s, &[]);
     }
@@ -370,9 +394,7 @@ fn session(s: &'static Shared, c: &Ctl, rx: &mpsc::Receiver<Cmd>, v: &mut Vec<Vo
     let mut clock = Out::null()?;
     clock.start()?;
     let mut idle: Option<Instant> = None;
-    let (mut a, mut b) = ([0f32; HOP], [0f32; HOP]);
-    // Um para a call e um para o fone: quem transmite ouve o som como ele sai.
-    let mut fx = [Effects::new(), Effects::new()];
+    let mut desk = Desk::new();
     loop {
         let mut h: [HANDLE; 2] = [clock.ev.0; 2];
         let n = if let Some(o) = &ear { h[1] = o.ev.0; 2 } else { 1 };
@@ -382,19 +404,21 @@ fn session(s: &'static Shared, c: &Ctl, rx: &mpsc::Receiver<Cmd>, v: &mut Vec<Vo
         }
         let g = (getf(&s.pads_volume).clamp(0., 2.), getf(&s.pads_monitor).clamp(0., 1.));
         Out::fill(&mut clock.sink, |_| {
-            blend(v, &mut a, &mut b, g);
-            for (f, x) in fx.iter_mut().zip([&mut a, &mut b]) { f.process(x, s.cast(), getf(&s.effect_amount)) }
+            desk.frame(v, g, s.cast(), getf(&s.effect_amount));
             #[cfg(test)]
-            tests::HEARD.lock().unwrap().extend_from_slice(&a);
-            tx.push(&a);
-            if let Some(o) = &mut ear { o.fifo.push(&b) }
+            tests::HEARD.lock().unwrap().extend_from_slice(&desk.call);
+            tx.push(&desk.call);
+            if let Some(o) = &mut ear { o.fifo.push(&desk.ear) }
         })?;
         // O fone saiu ou mudou: tenta de novo a cada segundo, sem parar o som da call.
         if ear.as_mut().is_some_and(|o| o.service().is_err()) { ear = None; tried = Instant::now(); }
         if ear.is_none() && hear(v) && tried.elapsed() > Duration::from_secs(1) { tried = Instant::now(); ear = open().ok(); }
         publish(s, v);
         // Fica aberto mais um pouco: o próximo som sai na hora.
-        if !v.is_empty() { idle = None } else if idle.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(3) { return Ok(()) }
+        if !v.is_empty() { idle = None; continue }
+        let quiet = idle.get_or_insert_with(Instant::now).elapsed();
+        if quiet > Duration::from_secs(3) { return Ok(()) }
+        if quiet > Duration::from_millis(1500) { desk.rest() }
     }
 }
 
@@ -466,6 +490,21 @@ mod tests {
         std::fs::write(&a, b"isto nao e som").unwrap();
         assert!(probe(&a).is_none());
         for p in [a, b] { let _ = std::fs::remove_file(p); }
+    }
+    /// O bipe do mudo sai limpo com qualquer efeito, e o volume geral não muda o timbre do efeito.
+    #[test]
+    fn efeito_nao_pega_o_bipe_nem_o_volume() {
+        let run = |mut v: Vec<Voice>, g: (f32, f32), fx: u32| { let mut d = Desk::new(); let (mut c, mut e) = (vec![], vec![]); for _ in 0..30 { d.frame(&mut v, g, fx, 0.8); c.extend(d.call); e.extend(d.ear); } (c, e) };
+        assert_eq!(run(vec![beep(true)], (1., 1.), 0).1, run(vec![beep(true)], (1., 0.), 3).1, "bipe com o Monstro ligado e o fone no mudo");
+        let tone = |call: bool| { let (mut tx, rx) = ring(16_384); tx.push(&(0..14_400).map(|i| (i as f32 * 0.05).sin() * 0.3).collect::<Vec<_>>()); let mut v = beep(true); (v.id, v.rx, v.call) = (7, rx, call); vec![v] };
+        for fx in [0, 3, 7, 8] {
+            let ((full, ear), (half, _)) = (run(tone(true), (1., 0.25), fx), run(tone(true), (0.5, 1.), fx));
+            assert!(full.iter().any(|x| x.abs() > 0.01));
+            assert!(full.iter().zip(&half).all(|(a, b)| (a * 0.5 - b).abs() < 1e-5), "efeito {fx}: volume da call");
+            assert!(full.iter().zip(&ear).all(|(a, b)| (a * 0.25 - b).abs() < 1e-5), "efeito {fx}: fone igual à call");
+        }
+        let (c, e) = run(tone(false), (1., 0.), 0);
+        assert!(c.iter().all(|x| *x == 0.) && e.iter().any(|x| x.abs() > 0.1), "ouvir antes toca só no fone, mesmo no mudo");
     }
     /// Começar no meio cai no ponto certo: a amplitude do sinal diz em que segundo ele está.
     #[test]

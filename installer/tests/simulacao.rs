@@ -63,6 +63,15 @@ fn instala_atualiza_e_remove() {
 
     fs::remove_file(ctx.dir.join("anotação do usuário.txt")).unwrap();
     install::install(&ctx, &quiet).unwrap();
+    // sons e fotos saem junto; o que não é do programa fica
+    let sons = ctx.appdata.join("sons");
+    fs::create_dir_all(&sons).unwrap();
+    for n in ["sons.json", "sons.bak"] { fs::write(ctx.appdata.join(n), b"{}").unwrap(); }
+    for n in ["som-1.mp3", "foto-1.rgba", "meu.txt"] { fs::write(sons.join(n), b"x").unwrap(); }
+    assert!(install::uninstall(&ctx, true, &quiet).unwrap().left.is_empty());
+    assert_eq!(fs::read_dir(&sons).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>(), ["meu.txt"]);
+    fs::remove_dir_all(&sons).unwrap();
+    install::install(&ctx, &quiet).unwrap();
     assert!(install::uninstall(&ctx, true, &quiet).unwrap().left.is_empty());
     assert!(!ctx.dir.exists() && !ctx.appdata.exists());
     let _ = fs::remove_dir_all(b);

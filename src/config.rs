@@ -49,7 +49,7 @@ fn defaults() -> Map<String, Value> {
 }
 /// Antivirus, backup ou o outro processo do Nitido podem segurar o arquivo por um instante. "Em uso" (32)
 /// se resolve logo e espera ate 1 s; falta de permissao quase nunca se resolve.
-fn retry<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn retry<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut left = 60;
     loop {
         match f() {
