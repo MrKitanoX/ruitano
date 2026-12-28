@@ -12,7 +12,7 @@ pub fn cable_info() -> CableInfo {
 }
 pub fn rename_cable(_ours: bool) -> bool { false }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, EffectKey }
+pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, EffectKey, Profile }
 pub mod update {
     #[derive(Clone, Debug, PartialEq)]
     pub struct Release { pub version: String }

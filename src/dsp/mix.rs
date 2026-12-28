@@ -97,6 +97,9 @@ impl Clear {
 struct Volume { gain: f32, ease: f32, hold: u32, ease_to: f32, step: f32, level: Level, open: f32, wait: u32, /** energia (dB) que sobe na hora e desce em ~60 ms: nao acompanha cada ciclo da voz */ env: f32 }
 /// Onde a fala media (dBFS) fica com o controle no fim.
 const LOUD: f32 = -14.;
+/// Volume automatico: a altura em que a fala fica (dBFS), e o maximo que uma voz forte desce (dB).
+const STEADY: f32 = -18.;
+const DOWN: f32 = -15.;
 /// Voz que ja chega forte ainda ganha isto (dB) no fim do controle; os picos ficam com a etapa lenta.
 const PUSH: f32 = 4.;
 /// Aumento maximo (dB). Nivel abaixo de `FAINT` pode nem ser voz: o maximo cai ate o que foi pedido.
@@ -143,6 +146,17 @@ impl Volume {
         self.ease_to = self.ease_to.max(floor);
         x * self.gain * self.ease
     }
+    /// Volume automatico: leva a fala ate `STEADY`, para cima ou para baixo. Silencio puro (mudo, tecla solta) nao
+    /// muda o que ja se sabe da voz: sem isto a volta viria alta demais.
+    fn steady(&mut self, x: &[f32; HOP]) -> f32 {
+        let e = level_db(x);
+        let l = if e > -75. { self.level.feed(e) } else { self.level.now() };
+        self.env = if e > self.env { e } else { self.env + (e - self.env) * 0.15 };
+        let want = ((e - l + 38.) / 8.).clamp(0., 1.);
+        if want >= self.open { self.open = want; self.wait = 30; } else if self.wait > 0 { self.wait -= 1; } else { self.open = (self.open - 0.025).max(want); }
+        let db = (STEADY - l).clamp(DOWN, (MOST - 2. * (FAINT - l).max(0.)).max(0.));
+        10f32.powf(if db > 0. { db * self.open } else { db } / 20.)
+    }
     /// O pico do quadro inteiro decide a reducao, que entra em rampa de 5 ms: nada de mexer no ganho a cada ciclo.
     fn peaks(&mut self, x: &[f32; HOP], goal: f32) {
         // So o ganho de destino: o resto da silaba fraca anterior dura 5 ms e e do limitador.
@@ -159,19 +173,19 @@ impl Volume {
 /// Soma o audio do app (SEM filtro) a voz e limita o pico em -1 dBFS sem distorcer.
 /// A voz tem prioridade: se a soma passa do teto, so o app abaixa. A voz so e limitada quando
 /// ela sozinha passa do teto. Abaixo do teto o sinal sai intacto, `MIX_LATENCY` amostras depois.
-pub struct Mixer { vol: Volume, clear: Clear, voice: Gain, app: Gain, dv: [f32; MIX_LATENCY], da: [f32; MIX_LATENCY], at: usize, gain: f32, last_app: f32, tail: f32, had_app: bool }
+pub struct Mixer { /** volume automatico: `voice_gain` nao conta */ pub auto: bool, vol: Volume, clear: Clear, voice: Gain, app: Gain, dv: [f32; MIX_LATENCY], da: [f32; MIX_LATENCY], at: usize, gain: f32, last_app: f32, tail: f32, had_app: bool }
 #[inline]
 fn clean(v: f32) -> f32 { if v.is_finite() { v.clamp(-16., 16.) } else { 0. } }
 impl Mixer {
     pub fn new() -> Self {
-        Self { vol: Volume::new(), clear: Clear::new(), voice: Gain::new(0.08), app: Gain::new(0.15), dv: [0.; MIX_LATENCY], da: [0.; MIX_LATENCY], at: 0, gain: 0., last_app: 0., tail: 0., had_app: false }
+        Self { auto: false, vol: Volume::new(), clear: Clear::new(), voice: Gain::new(0.08), app: Gain::new(0.15), dv: [0.; MIX_LATENCY], da: [0.; MIX_LATENCY], at: 0, gain: 0., last_app: 0., tail: 0., had_app: false }
     }
     /// `app_gain` e linear (0..4) e suavizado. Passar `None` corta o app com um fim de 2 ms;
     /// quando ele volta, o volume sobe do zero. `voice_gain` e linear, so da voz, suavizado (20 ms).
     pub fn process(&mut self, voice: &mut [f32; HOP], voice_gain: f32, app: Option<&[f32; HOP]>, app_gain: f32) { self.process_with(voice, voice_gain, app, app_gain, None) }
     /// `pads`: os sons do usuario, ja com volume e transicoes. Entram junto do app e tambem cedem lugar a voz.
     pub fn process_with(&mut self, voice: &mut [f32; HOP], voice_gain: f32, app: Option<&[f32; HOP]>, app_gain: f32, pads: Option<&[f32; HOP]>) {
-        let loud = if voice_gain.is_finite() { voice_gain.clamp(0., 4.) } else { 1. };
+        let loud = if self.auto { 1. } else if voice_gain.is_finite() { voice_gain.clamp(0., 4.) } else { 1. };
         let goal = if app.is_some() && app_gain.is_finite() { app_gain.clamp(0., 4.) } else { 0. };
         if app.is_none() {
             if self.had_app { self.tail = self.last_app; }
@@ -182,7 +196,7 @@ impl Mixer {
         for v in &mut now { *v = clean(*v) }
         let k = reach(loud) * self.vol.open;
         self.clear.run(&mut now, if k < 0.01 { 0. } else { k });
-        let loud = self.vol.plan(&now, loud);
+        let loud = if self.auto { self.vol.steady(&now) } else { self.vol.plan(&now, loud) };
         self.vol.peaks(&now, loud);
         for (i, v) in voice.iter_mut().enumerate() {
             self.gain += (goal - self.gain) * (1. / 960.); // 20 ms
@@ -549,6 +563,34 @@ mod tests {
         assert!(run(100, 0.1, true) == 1., "mudo nao abaixa a musica");
     }
     /// Volume alto: a fala baixa sobe o que foi pedido, a ja forte sobe pouco, e o ruido da pausa nao sobe junto.
+    /// Longe, normal ou gritando: a fala sai na mesma altura; a pausa nao sobe, e o silencio nao faz a volta sair alta.
+    #[test]
+    fn volume_automatico_iguala() {
+        let fala = |amp: f32, n: usize| -> Vec<f32> { (0..n).map(|i| { let t = i as f32 / 48_000.; let env = (t * 3.5 * std::f32::consts::PI).sin().max(0.).sqrt(); (1..9).map(|k| (t * 140. * k as f32 * std::f32::consts::TAU).sin() / k as f32).sum::<f32>() * env * amp }).collect() };
+        let run = |m: &mut Mixer, x: &[f32]| -> Vec<f32> { x.chunks_exact(HOP).flat_map(|c| { let mut b: [f32; HOP] = c.try_into().unwrap(); m.process(&mut b, 4., None, 0.); b }).collect() };
+        let nivel = |v: &[f32]| { let mut l: Vec<f32> = v.chunks_exact(HOP).map(level_db).collect(); l.sort_by(f32::total_cmp); l[l.len() * 3 / 4] };
+        let mut out = vec![];
+        for amp in [0.012f32, 0.05, 0.2, 0.55] {
+            let mut m = Mixer::new();
+            m.auto = true;
+            let x = fala(amp, 48_000 * 8);
+            let y = run(&mut m, &x);
+            out.push(nivel(&y[48_000 * 4..]));
+            println!("entrou {:.1} dBFS, saiu {:.1} dBFS", nivel(&x[48_000 * 4..]), out.last().unwrap());
+            let before = level_db(&y[48_000 * 5..48_000 * 8]);
+            // um minuto com a tecla solta, e de volta
+            run(&mut m, &vec![0.; 48_000 * 60]);
+            let back = level_db(&run(&mut m, &fala(amp, 48_000 * 2))[..48_000 * 2]);
+            assert!((back - before).abs() < 2., "voltou em {back:.1}, estava em {before:.1}");
+            // chiado fraco na pausa: nao sobe
+            let hiss: Vec<f32> = (0..48_000 * 3).map(|i| ((i * 7919 % 1013) as f32 / 506. - 1.) * amp * 0.004).collect();
+            let z = run(&mut m, &hiss);
+            assert!(level_db(&z[96_000..]) < level_db(&hiss[96_000..]) + 1.);
+        }
+        let (lo, hi) = out.iter().fold((0f32, -99f32), |(a, b), v| (a.min(*v), b.max(*v)));
+        assert!(hi - lo < 4., "{out:?}");
+        assert!(out.iter().all(|v| (*v - STEADY).abs() < 5.), "{out:?}");
+    }
     #[test]
     fn volume_nao_sobe_o_ruido() {
         let mut r = Rng(3);

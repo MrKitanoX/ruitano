@@ -2,6 +2,7 @@
 mod fake;
 mod host;
 mod pads;
+mod profiles;
 mod raster;
 mod state;
 mod sys;
@@ -39,6 +40,8 @@ struct App {
     base: f32,
     copied_cmd: Option<(String, std::time::Instant)>,
     license_failed: bool,
+    /// perfil que esta para ser excluido
+    sure: Option<u32>,
     update: update::Updater,
 }
 
@@ -59,12 +62,13 @@ impl App {
         voice.seen = fake.as_ref().is_some_and(|f| f.testing());
         let mut tab = tabs::Tab::Voice;
         if let (true, Ok(n)) = (fake.is_some(), std::env::var("NITIDO_TAB")) { tab = tabs::TABS[n.parse::<usize>().unwrap_or(0).min(tabs::TABS.len() - 1)].0; }
+        if fake.is_some() && std::env::var("NITIDO_FAKE").is_ok_and(|f| f == "perfis") { tab = tabs::Tab::Profiles; }
         let up = update::Updater::default();
         if fake.is_some() && std::env::var("NITIDO_FAKE").is_ok_and(|f| f == "atualiza") { up.set(update::Stage::Found(crate::platform::update::example())); }
         let real = fake.is_none();
         let mut pads = pads::Pads::default();
         if fake.is_some() { pads.open(std::env::var("NITIDO_EDIT").ok().and_then(|n| n.parse().ok())); }
-        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice };
+        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice };
         if real && a.m.cfg.check_updates { a.update.check(ctx, true); }
         a
     }
@@ -172,23 +176,28 @@ mod tests {
         assert!(sh.voice_gain() > 2.0);
         click(&ctx, &mut app, 300.0, 312.0);
         assert_eq!(sh.voice_gain(), 1.0, "dois cliques voltam para 100%");
-        click(&ctx, &mut app, 200.0, 606.0);
+        click(&ctx, &mut app, 350.0, 375.0);
+        assert_eq!(sh.auto_volume.load(Relaxed), 1, "volume automatico");
+        for _ in 0..40 { frame(&ctx, &mut app, vec![]); }
+        click(&ctx, &mut app, 370.0, 312.0);
+        assert_eq!((sh.auto_volume.load(Relaxed), sh.voice_gain()), (0, 4.0), "mexer na barra volta ao volume escolhido a mao");
+        click(&ctx, &mut app, 200.0, 652.0);
         assert_eq!(sh.echo.load(Relaxed), 1, "eco");
-        click(&ctx, &mut app, 200.0, 548.0); // abre a lista de microfones
-        click(&ctx, &mut app, 200.0, 681.0); // terceiro item
+        click(&ctx, &mut app, 200.0, 594.0); // abre a lista de microfones
+        click(&ctx, &mut app, 200.0, 727.0); // terceiro item
         assert_eq!(app.m.cfg.mic_id.as_deref(), Some("b"), "microfone");
         assert!(!egui::Popup::is_any_open(&ctx), "a lista fecha depois da escolha");
         assert_eq!(sh.test_start.load(Relaxed), 0);
-        click(&ctx, &mut app, 334.0, 396.0);
+        click(&ctx, &mut app, 334.0, 442.0);
         assert_eq!((sh.test_start.load(Relaxed), sh.test_stop.load(Relaxed)), (1, 0), "testar");
         sh.test_state.store(1, Relaxed);
         frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, 334.0, 396.0);
+        click(&ctx, &mut app, 334.0, 442.0);
         assert_eq!((sh.test_start.load(Relaxed), sh.test_stop.load(Relaxed)), (1, 1), "parar");
         sh.test_state.store(0, Relaxed);
-        click(&ctx, &mut app, 334.0, 450.0);
+        click(&ctx, &mut app, 334.0, 498.0);
         assert_eq!(sh.listen.load(Relaxed), 1, "ouvir ao vivo");
-        click(&ctx, &mut app, 334.0, 450.0);
+        click(&ctx, &mut app, 334.0, 498.0);
         assert_eq!(sh.listen.load(Relaxed), 0, "parar de ouvir");
         // timbre: preset, controle, comparar e desfazer
         app.go(tabs::Tab::Tone);
@@ -217,6 +226,31 @@ mod tests {
         assert_eq!(sh.effect.load(Relaxed), 5, "robo");
         click(&ctx, &mut app, 80.0, 176.0);
         assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (0, "robo"), "normal guarda a escolha");
+        // a voz montada pela pessoa
+        click(&ctx, &mut app, 100.0, 601.0);
+        assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (18, "minha"));
+        click(&ctx, &mut app, 370.0, 672.0);
+        assert_eq!(sh.mine(), [12.0, 0.0, 0.0, 0.0, 0.0], "tom no maximo");
+        // apertar para falar
+        app.go(tabs::Tab::Keys);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 350.0, 115.0);
+        assert_eq!((sh.push_talk.load(Relaxed), sh.talk()), (1, None), "ligado, mas sem tecla o microfone segue aberto");
+        // perfis: guarda, muda tudo e volta com um clique
+        app.go(tabs::Tab::Profiles);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 200.0, 174.0);
+        assert_eq!(app.m.board.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Jogo"]);
+        let was = app.m.cfg.settings();
+        app.m.cfg.wear(&Default::default());
+        app.m.changed();
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!((sh.push_talk.load(Relaxed), sh.effect.load(Relaxed)), (0, 0));
+        click(&ctx, &mut app, 340.0, 240.0);
+        assert_eq!((app.m.cfg.settings() == was, sh.push_talk.load(Relaxed), sh.effect.load(Relaxed), sh.mine()[0]), (true, 1, 18, 12.0));
+        assert_eq!(app.m.cfg.mic_id.as_deref(), Some("b"), "o microfone nao muda");
+        app.m.cfg.push_talk = false;
+        app.m.cfg.effect = "robo".into();
         // faixa do efeito na aba Voz, logo abaixo do topo (174 + 30)
         app.m.cfg.effect_on = true;
         app.m.changed();

@@ -5,7 +5,7 @@ use crate::HOP;
 use std::f32::consts::{PI, TAU};
 
 /// (identificador gravado na config e usado em `--efeito`, nome, descricao). O indice 0 e "sem efeito".
-pub const EFFECTS: [(&str, &str, &str); 18] = [
+pub const EFFECTS: [(&str, &str, &str); 19] = [
     ("nenhum", "Normal", "Sua voz, sem efeito"),
     ("grossa", "Voz grossa", "Mais grave"),
     ("fina", "Voz fina", "Mais aguda"),
@@ -24,8 +24,11 @@ pub const EFFECTS: [(&str, &str, &str); 18] = [
     ("desenho", "Desenho", "Personagem de desenho animado"),
     ("idosa", "Idosa", "Trêmula, de mais idade"),
     ("sussurro", "Sussurro", "Só o sopro, sem voz"),
+    ("minha", "Minha voz", "Do jeito que você montou"),
 ];
-/// Ordem na janela. O indice nao muda: e o que os processos trocam entre si.
+/// O efeito que a pessoa monta (`Config::my_voice`).
+pub const MINE: usize = 18;
+/// Ordem na janela, sem "Minha voz", que tem lugar proprio. O indice nao muda: e o que os processos trocam entre si.
 pub const ORDER: [usize; 18] = [0, 12, 13, 1, 2, 14, 15, 16, 17, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 pub fn index_of(id: &str) -> u32 { EFFECTS.iter().position(|e| e.0.eq_ignore_ascii_case(id)).unwrap_or(0) as u32 }
 
@@ -145,16 +148,19 @@ impl Room {
     }
 }
 
-pub struct Effects { cur: u32, mix: f32, amount: f32, pitch: Pitch, throat: Throat, line: Line, room: Room, q: [Biquad; 3], ph: [f32; 2], env: f32, noise: u32, lp: f32 }
+pub struct Effects { cur: u32, mix: f32, amount: f32, pitch: Pitch, throat: Throat, line: Line, room: Room, q: [Biquad; 3], ph: [f32; 2], env: f32, noise: u32, lp: f32, /** "Minha voz": em uso e pedido */ mine: [[f32; 5]; 2] }
 impl Default for Effects { fn default() -> Self { Self::new() } }
 impl Effects {
     pub fn new() -> Self {
-        Self { cur: 0, mix: 0., amount: 0.5, pitch: Pitch::new(), throat: Throat::new(), line: Line::new(32_768), room: Room::new(), q: [Biquad::default(); 3], ph: [0.; 2], env: 0., noise: 1, lp: 0. }
+        Self { cur: 0, mix: 0., amount: 0.5, pitch: Pitch::new(), throat: Throat::new(), line: Line::new(32_768), room: Room::new(), q: [Biquad::default(); 3], ph: [0.; 2], env: 0., noise: 1, lp: 0., mine: [[0.; 5]; 2] }
     }
+    /// Controles de "Minha voz"; chegam ao valor novo em 20 ms.
+    pub fn set_mine(&mut self, m: [f32; 5]) { for ((v, x), (lo, hi)) in self.mine[1].iter_mut().zip(m).zip(crate::config::MY_RANGE) { *v = if x.is_finite() { x.clamp(lo, hi) } else { 0. } } }
     fn enter(&mut self, kind: u32, amount: f32) {
         // So limpa o que o efeito usa: zerar tudo tocaria memoria a toa.
-        match kind { 1..=4 | 6 => self.pitch.clear(), 12..=17 => self.throat.clear(), _ => {} }
-        match kind { 5 | 8 | 10 | 11 => self.line.clear(), 9 => self.room.clear(), _ => {} }
+        match kind { 1..=4 | 6 => self.pitch.clear(), 12..=18 => self.throat.clear(), _ => {} }
+        self.mine[0] = self.mine[1];
+        match kind { 5 | 8 | 10 | 11 | 18 => self.line.clear(), 9 => self.room.clear(), _ => {} }
         (self.cur, self.mix, self.amount, self.ph, self.env, self.lp) = (kind, 0., amount, [0.; 2], 0., 0.);
         self.q = match kind {
             2 | 4 => [Biquad::new(12_500., 0.7, false); 3], // o que passaria de 24 kHz voltaria como chiado
@@ -164,6 +170,7 @@ impl Effects {
             11 => [Biquad::new(650., 1.4, false), Biquad::new(900., 0.7, false), Biquad::default()],
             12 | 15 => [Biquad::new(130., 0.7, true), Biquad::default(), Biquad::default()],
             17 => [Biquad::new(350., 0.7, true), Biquad::default(), Biquad::default()],
+            18 => [Biquad::new(70., 0.7, true), Biquad::new(4_200., 0.7, false), Biquad::default()],
             _ => [Biquad::default(); 3],
         };
     }
@@ -185,6 +192,7 @@ impl Effects {
             self.amount += (amount - self.amount) * (1. / 960.);
             self.mix = if up { (self.mix + 1. / HOP as f32).min(1.) } else { (self.mix - 1. / HOP as f32).max(0.) };
             let x = if v.is_finite() { v.clamp(-4., 4.) } else { 0. };
+            if self.cur == MINE as u32 { let [now, to] = &mut self.mine; for (n, t) in now.iter_mut().zip(to) { *n += (*t - *n) * (1. / 960.) } }
             let y = self.run(x);
             *v = x + (y - x) * self.mix;
         }
@@ -254,6 +262,17 @@ impl Effects {
             13 => self.throat.run(x, Shape { tone: Tone::To(130. - 40. * a, 0.42, 1.), size: 0.96 - 0.15 * a, shake: 0., whisper: false }),
             14 => self.throat.run(x, Shape { tone: Tone::By(0.78 - 0.25 * a), size: 0.86 - 0.2 * a, shake: 0., whisper: false }),
             16 => self.throat.run(x, Shape { tone: Tone::By(1.08), size: 1.04, shake: 0.35 + 0.65 * a, whisper: false }),
+            18 => {
+                let [tone, body, shake, rough, echo] = self.mine[0];
+                let y = self.throat.run(x, Shape { tone: Tone::By(ratio(tone)), size: (body * 0.034).exp(), shake, whisper: false });
+                let y = self.q[0].run(y);
+                let d = self.q[1].run((y * (1.5 + 5. * rough)).tanh() * (0.6 - 0.35 * rough));
+                let y = y + (d - y) * rough;
+                let e = self.line.at(13_500);
+                self.lp += (e - self.lp) * 0.45;
+                self.line.push(y + self.lp * 0.5);
+                y + self.lp * 0.75 * echo
+            }
             _ => {
                 self.line.push(x);
                 let w = (self.turn(0, 2.7) * TAU).sin() + 0.5 * (self.turn(1, 1.1) * TAU).sin();
@@ -344,6 +363,30 @@ mod tests {
                 assert!((t / quer - 1.).abs() < 0.08 && (f - size).abs() < 0.07);
             }
         }
+    }
+    /// Cada controle de "Minha voz" faz so o que diz, e mexer nele falando nao estala.
+    #[test]
+    fn minha_voz() {
+        let x = vogal(HOP * 300, 125.);
+        let run = |m: [f32; 5]| { let mut e = Effects::new(); e.set_mine(m); go(&x, |_, f| e.process(f, MINE as u32, 0.)) };
+        let (t0, f0) = (tom(&x[96_000..]), pico(&x[96_000..105_600], 2_000., 3_600.));
+        for (m, st, size) in [([0.; 5], 0f32, 1f32), ([5., 0., 0., 0., 0.], 5., 1.), ([-7., 0., 0., 0., 0.], -7., 1.), ([0., 5., 0., 0., 0.], 0., 1.185), ([0., -5., 0., 0., 0.], 0., 0.844), ([4., -4., 0., 0., 0.], 4., 0.873)] {
+            let y = run(m);
+            let (r, f) = (12. * (tom(&y[96_000..]) / t0).log2(), pico(&y[96_000..105_600], 2_000., 3_600.) / f0);
+            println!("{m:?}: {r:+.2} semitons, ressonancia x{f:.2} (pedido x{size:.2}), nivel {:+.1} dB", db(&y[48_000..]) - db(&x[48_000..]));
+            assert!((r - st).abs() < 0.8 && (f - size).abs() < 0.08);
+        }
+        let seco = run([0.; 5]);
+        for m in [[0., 0., 0., 1., 0.], [0., 0., 0., 0., 1.], [0., 0., 1., 0., 0.]] {
+            let y = run(m);
+            let d = db(&y[48_000..]) - db(&x[48_000..]);
+            println!("{m:?}: nivel {d:+.1} dB");
+            assert!(d.abs() < 4. && y.iter().zip(&seco).any(|(a, b)| (a - b).abs() > 0.01) && y.iter().all(|v| v.abs() < 2.));
+        }
+        // girar tudo no meio da fala, e lixo na memoria
+        let mut e = Effects::new();
+        let y = go(&x, |k, f| { e.set_mine(if k % 40 < 20 { [12., 10., 1., 1., 1.] } else { [-12., -10., 0., 0., f32::NAN] }); e.process(f, MINE as u32, 0.5) });
+        assert!(y.iter().all(|v| v.is_finite() && v.abs() < 2.));
     }
     #[test]
     fn nivel_silencio_e_custo() {

@@ -54,7 +54,18 @@ pub struct Shared {
     pub cast_fx: AtomicU32,
     /// motor -> UI: teclas que outro programa ja tomou, no formato de `sons::Pad::key` (0 = vazio)
     pub keys_bad: [AtomicU32; 16],
+    pub auto_volume: AtomicU32,
+    /// `Config::my_voice` (bits f32)
+    pub my_voice: [AtomicU32; 5],
+    /// apertar para falar: ligado, codigo da tecla (0 = nenhuma; `NO_KEY` = ainda nao se sabe) e, do motor, se esta falando
+    pub push_talk: AtomicU32,
+    pub talk_key: AtomicU32,
+    pub talking: AtomicU32,
+    /// motor -> UI: ++ a cada quadro em que a voz bateu no maximo do microfone
+    pub clipped: AtomicU32,
 }
+/// A lista de teclas nao pode ser lida ainda: com apertar para falar ligado, o microfone espera fechado.
+pub const NO_KEY: u32 = u32::MAX;
 pub const PLAYING: usize = 8;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +90,9 @@ impl Shared {
         setf(&self.effect_amount, c.effect_amount);
         self.tone.store(crate::dsp::timbre::index_of(&c.tone), Relaxed);
         for (a, v) in self.tone_eq.iter().zip([c.tone_low, c.tone_clear, c.tone_air]) { setf(a, v); }
+        self.auto_volume.store(c.auto_volume as u32, Relaxed);
+        self.push_talk.store(c.push_talk as u32, Relaxed);
+        for (a, v) in self.my_voice.iter().zip(c.my_voice) { setf(a, v); }
         self.duck.store(c.duck as u32, Relaxed);
         self.cast_fx.store(c.cast_fx as u32, Relaxed);
         setf(&self.pads_volume, c.pads_volume);
@@ -87,6 +101,9 @@ impl Shared {
     /// Guarda as teclas que nao funcionam, para a janela avisar. Um atalho que falha calado engana: parece mudo e nao esta.
     pub fn set_keys_bad(&self, v: impl Iterator<Item = u32>) { for (a, k) in self.keys_bad.iter().zip(v.chain(std::iter::repeat(0))) { a.store(k, Relaxed) } }
     pub fn key_bad(&self, k: u32) -> bool { k != 0 && self.keys_bad.iter().any(|a| a.load(Relaxed) == k) }
+    pub fn mine(&self) -> [f32; 5] { std::array::from_fn(|i| getf(&self.my_voice[i])) }
+    /// Tecla de falar, se o modo estiver valendo. Ligado sem tecla nenhuma nao vale: o microfone nunca abriria.
+    pub fn talk(&self) -> Option<u32> { Some(self.talk_key.load(Relaxed)).filter(|k| *k != 0 && self.push_talk.load(Relaxed) != 0) }
     /// O timbre pronto para `Timbre::process`.
     pub fn tone(&self) -> (u32, [f32; 3]) { (self.tone.load(Relaxed), std::array::from_fn(|i| getf(&self.tone_eq[i]))) }
     /// Efeito dos sons e do aplicativo transmitidos; 0 = nenhum.

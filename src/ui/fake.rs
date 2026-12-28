@@ -16,16 +16,21 @@ impl Fake {
         // salvar em modo de mentira vai para uma pasta temporaria
         std::env::set_var("APPDATA", std::env::temp_dir().join("nitido-fake"));
         let br = self.is("browser"); let app = self.0.starts_with("app");
-        Config { tone: if self.is("timbre") || self.testing() { "locutor" } else { "natural" }.into(), tone_low: if self.is("timbre") { 7.5 } else if self.testing() { 5.0 } else { 0.0 }, tone_clear: if self.is("timbre") || self.testing() { 3.0 } else { 0.0 }, tone_air: if self.is("timbre") || self.testing() { 4.0 } else { 0.0 }, voice_volume: if app { 2.5 } else { 1.0 }, effect: "robo".into(), effect_on: self.is("efeito") || self.is("sons-toca"), enabled: !self.is("off"), app_audio: app || br, app_exe: (app || br).then(|| if br { "chrome.exe" } else { "Spotify.exe" }.into()), ..Default::default() }
+        Config { push_talk: self.is("falar"), auto_volume: self.is("auto"), my_voice: if self.is("minha") { [3.5, -2.0, 0.0, 0.25, 0.1] } else { [0.0; 5] }, tone: if self.is("timbre") || self.testing() { "locutor" } else { "natural" }.into(), tone_low: if self.is("timbre") { 7.5 } else if self.testing() { 5.0 } else { 0.0 }, tone_clear: if self.is("timbre") || self.testing() { 3.0 } else { 0.0 }, tone_air: if self.is("timbre") || self.testing() { 4.0 } else { 0.0 }, voice_volume: if app { 2.5 } else { 1.0 }, effect: if self.is("minha") { "minha" } else { "robo" }.into(), effect_on: self.is("efeito") || self.is("minha") || self.is("sons-toca"), enabled: !self.is("off"), app_audio: app || br, app_exe: (app || br).then(|| if br { "chrome.exe" } else { "Spotify.exe" }.into()), ..Default::default() }
     }
     pub fn board(&self) -> Board {
-        if !self.0.starts_with("sons") { return Board::default(); }
+        if !self.0.starts_with("sons") {
+            let now = self.config();
+            let p = |id, name: &str, key, set| crate::sons::Profile { id, name: name.into(), key, set };
+            let profiles = if self.is("perfis") { vec![p(1, "Jogo", 0x7A, now.settings()), p(2, "Reunião", 0, Config { auto_volume: true, tone: "clara".into(), intensity: 0.9, echo_cancel: true, ..now }.settings())] } else { vec![] };
+            return Board { talk: if self.is("falar") { 0x05 } else { 0 }, profiles, ..Default::default() };
+        }
         // uma foto de exemplo: por do sol em degrade
         let px: Vec<u8> = (0..PHOTO * PHOTO).flat_map(|i| { let (x, y) = ((i % PHOTO) as f32 / PHOTO as f32 - 0.5, (i / PHOTO) as f32 / PHOTO as f32); if x * x + (y - 0.55) * (y - 0.55) < 0.05 { [255, 236, 170, 255] } else { [(250.0 - 120.0 * y) as u8, (120.0 - 60.0 * y) as u8, (90.0 + 90.0 * y) as u8, 255] } }).collect();
         let _ = std::fs::create_dir_all(crate::sons::dir());
         let _ = std::fs::write(crate::sons::dir().join("foto-1.rgba"), px);
         let names = [("Buzina", 2.4, 0x7C), ("Risada de fundo", 5.0, 0x2_0070), ("Por do sol, música inteira", 184.0, 0), ("Aplausos", 7.0, 0), ("Tambores", 3.0, 0)];
-        Board { disk: Default::default(), next_id: 9, keys: [0x7D, 0, 0x3_0045, 0], effect_keys: [("robo".to_string(), 0x7E), ("monstro".to_string(), 0x7F)].into(), pads: names.into_iter().enumerate().map(|(i, n)| Pad { fav: i == 3, id: i as u32 + 1, name: n.0.into(), secs: n.1, key: n.2, file: "x.wav".into(), start: if i == 2 { 42.0 } else { 0.0 }, end: if i == 2 { 95.0 } else { 0.0 }, photo: (i == 2).then(|| "foto-1.rgba".into()), ..Default::default() }).collect() }
+        Board { talk: 0, profiles: vec![], disk: Default::default(), next_id: 9, keys: [0x7D, 0, 0x3_0045, 0], effect_keys: [("robo".to_string(), 0x7E), ("monstro".to_string(), 0x7F)].into(), pads: names.into_iter().enumerate().map(|(i, n)| Pad { fav: i == 3, id: i as u32 + 1, name: n.0.into(), secs: n.1, key: n.2, file: "x.wav".into(), start: if i == 2 { 42.0 } else { 0.0 }, end: if i == 2 { 95.0 } else { 0.0 }, photo: (i == 2).then(|| "foto-1.rgba".into()), ..Default::default() }).collect() }
     }
     pub fn lists(&self) -> Lists {
         let mics = if self.is("nomic") { vec![] } else { vec![
@@ -44,6 +49,8 @@ impl Fake {
         sh.status.store(st as u32, Relaxed);
         setf(&sh.load, 0.5);
         if self.0.starts_with("app") || self.is("browser") { sh.app_state.store(2, Relaxed); }
+        if self.is("falar") { sh.talk_key.store(0x05, Relaxed); }
+        if self.is("estoura") { std::thread::spawn(move || loop { sh.clipped.fetch_add(2, Relaxed); std::thread::sleep(std::time::Duration::from_millis(50)); }); }
         if self.is("mudo") { sh.muted.store(1, Relaxed); }
         if self.is("sons-tecla") { sh.keys_bad[0].store(0x7D, Relaxed); }
         if self.is("sons-toca") { sh.playing[0].store(3, Relaxed); sh.playing_at[0].store(700, Relaxed); }

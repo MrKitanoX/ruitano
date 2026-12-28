@@ -43,6 +43,7 @@ pub struct Level(f32);
 impl Level {
     pub const UNKNOWN: f32 = -60.;
     pub fn new() -> Self { Self(Self::UNKNOWN) }
+    pub fn now(&self) -> f32 { self.0 }
     pub fn feed(&mut self, e: f32) -> f32 {
         if e > -55. && e > self.0 - 25. { self.0 += (e - self.0) * if e > self.0 + 10. { 0.1 } else if e > self.0 { 0.02 } else { 0.0033 } }
         else if self.0 > -40. { self.0 -= 0.005 }

@@ -404,6 +404,7 @@ fn session(s: &'static Shared, c: &Ctl, rx: &mpsc::Receiver<Cmd>, v: &mut Vec<Vo
         }
         let g = (getf(&s.pads_volume).clamp(0., 2.), getf(&s.pads_monitor).clamp(0., 1.));
         Out::fill(&mut clock.sink, |_| {
+            for f in &mut desk.fx { f.set_mine(s.mine()) }
             desk.frame(v, g, s.cast(), getf(&s.effect_amount));
             #[cfg(test)]
             tests::HEARD.lock().unwrap().extend_from_slice(&desk.call);

@@ -12,6 +12,12 @@ pub struct Config {
     /// Volume da voz filtrada, VOICE_MIN..=VOICE_MAX. 1 = como sai do filtro; acima disso, quao perto de uma voz
     /// alta de call ela fica (ver `dsp::mix::Volume`).
     pub voice_volume: f32,
+    /// mantem a voz sempre na mesma altura; `voice_volume` espera guardado
+    pub auto_volume: bool,
+    /// apertar para falar: o microfone so abre com a tecla `sons::Board::talk` apertada
+    pub push_talk: bool,
+    /// o efeito "Minha voz": tom (semitons), corpo (-10..=10), tremor, rouquidao e eco (0..=1)
+    pub my_voice: [f32; 5],
     pub enabled: bool,
     /// identificador em `timbre::PRESETS`, e os tres controles em dB (o preset os preenche, a pessoa ajusta)
     pub tone: String,
@@ -41,9 +47,24 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { voice_volume: 1.0, enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, cast_fx: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
+        Self { voice_volume: 1.0, auto_volume: false, push_talk: false, my_voice: [0.; 5], enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, cast_fx: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
     }
 }
+/// Faixa de cada controle de `Config::my_voice`.
+pub const MY_RANGE: [(f32, f32); 5] = [(-12., 12.), (-10., 10.), (0., 1.), (0., 1.), (0., 1.)];
+/// O que um perfil guarda: como a voz sai. Aparelhos, aplicativo escolhido e preferencias da janela ficam de fora.
+macro_rules! settings { ($($f:ident: $t:ty),* $(,)?) => {
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct Settings { $(pub $f: $t),* }
+    impl Default for Settings { fn default() -> Self { Config::default().settings() } }
+    impl Config {
+        pub fn settings(&self) -> Settings { Settings { $($f: self.$f.clone()),* } }
+        pub fn wear(&mut self, s: &Settings) { $(self.$f = s.$f.clone();)* self.tidy(); }
+    }
+} }
+settings! { voice_volume: f32, auto_volume: bool, push_talk: bool, my_voice: [f32; 5], enabled: bool, tone: String, tone_low: f32, tone_clear: f32, tone_air: f32, intensity: f32, echo_cancel: bool,
+    effect: String, effect_on: bool, effect_amount: f32, duck: bool, cast_fx: bool, app_volume: f32, pads_volume: f32, pads_monitor: f32 }
 fn defaults() -> Map<String, Value> {
     match serde_json::to_value(Config::default()) { Ok(Value::Object(m)) => m, _ => Map::new() }
 }
@@ -78,14 +99,20 @@ impl Config {
             if serde_json::from_value::<Self>(Value::Object(good.clone())).is_err() { good.insert(k, old); }
         }
         let mut c: Self = serde_json::from_value(Value::Object(good)).unwrap_or_default();
+        c.tidy();
+        c
+    }
+    /// Valores fora da faixa (arquivo editado a mao, outra versao) voltam para ela.
+    fn tidy(&mut self) {
+        let c = self;
+        for (v, (lo, hi)) in c.my_voice.iter_mut().zip(MY_RANGE) { *v = v.clamp(lo, hi); }
         c.intensity = c.intensity.clamp(0., 1.);
         c.app_volume = c.app_volume.clamp(0., 2.);
         c.voice_volume = c.voice_volume.clamp(VOICE_MIN, VOICE_MAX);
         (c.effect_amount, c.pads_volume, c.pads_monitor) = (c.effect_amount.clamp(0., 1.), c.pads_volume.clamp(0., 2.), c.pads_monitor.clamp(0., 1.));
         for v in [&mut c.tone_low, &mut c.tone_clear, &mut c.tone_air] { *v = v.clamp(-crate::dsp::timbre::RANGE, crate::dsp::timbre::RANGE); }
-        c.mic_id = c.mic_id.filter(|s| !s.is_empty());
-        c.app_exe = c.app_exe.filter(|s| !s.is_empty());
-        c
+        c.mic_id = c.mic_id.take().filter(|s| !s.is_empty());
+        c.app_exe = c.app_exe.take().filter(|s| !s.is_empty());
     }
     pub fn save(&self) -> std::io::Result<()> { self.save_to(&Self::path()) }
     fn save_to(&self, p: &Path) -> std::io::Result<()> {
@@ -138,6 +165,18 @@ mod tests {
         let c = parse(r#"{"enabled":false,"intensity":"alta","mic_id":7,"app_volume":1e9,"app_exe":"Spotify.exe","echo_cancel":true,"novo":[1]}"#);
         assert_eq!(c, Config { enabled: false, app_exe: Some("Spotify.exe".into()), echo_cancel: true, app_volume: 2., ..Default::default() });
         assert_eq!(parse(r#"{"intensity":null,"app_volume":-3,"mic_id":""}"#), Config { app_volume: 0., ..Default::default() });
+    }
+    #[test]
+    fn perfil_troca_a_voz_e_nao_os_aparelhos() {
+        let jogo = Config { intensity: 0.4, effect: "robo".into(), effect_on: true, my_voice: [3.5, -2., 0.1, 0.33, 0.2], push_talk: true, mic_id: Some("a".into()), ..Default::default() }.settings();
+        let lido: Settings = serde_json::from_str(&serde_json::to_string(&jogo).unwrap()).unwrap();
+        assert_eq!(lido, jogo, "gravar e ler nao muda nada: e assim que a janela sabe qual esta em uso");
+        let mut c = Config { mic_id: Some("b".into()), autostart: true, app_exe: Some("x.exe".into()), tone: "clara".into(), ..Default::default() };
+        c.wear(&lido);
+        assert_eq!(c.settings(), jogo);
+        assert_eq!((c.mic_id.as_deref(), c.autostart, c.app_exe.as_deref()), (Some("b"), true, Some("x.exe")));
+        c.wear(&Settings { intensity: 9., my_voice: [99., -99., 2., -1., 0.5], ..jogo });
+        assert_eq!((c.intensity, c.my_voice), (1., [12., -10., 1., 0., 0.5]));
     }
     #[test]
     fn arquivo_estragado_e_versao_futura() {

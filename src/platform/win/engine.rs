@@ -26,6 +26,7 @@ use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 /// Fila entre o relógio do mic e o da saída. A folga contra atrasos é `alvo - 497` amostras: um bloco
 /// inteiro (quando as fases dos dois relógios se cruzam) mais 2 ms de irregularidade do sistema.
@@ -680,7 +681,9 @@ impl Finish {
     fn process(&mut self, f: &mut [f32; HOP], s: &Shared) {
         let (p, eq) = s.tone();
         self.tone.process(f, p, eq);
+        self.fx.set_mine(s.mine());
         self.fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
+        self.loud.auto = s.auto_volume.load(Relaxed) != 0;
         self.loud.process(f, s.voice_gain(), None, 0.);
     }
 }
@@ -905,6 +908,22 @@ fn listen_tick(s: &Shared, c: &Ctl, cur: &mut Option<Listen>, tries: &mut (u32, 
 
 fn rms(b: &[f32]) -> f32 { (b.iter().map(|v| v * v).sum::<f32>() / b.len() as f32).sqrt() }
 
+/// Apertar para falar. Solta 0,25 s depois da tecla: a voz sai do filtro um pouco atrasada, e o fim da palavra se perderia.
+#[derive(Default)]
+struct Hold { left: u32 }
+impl Hold {
+    /// `active` = o modo vale; `down` = tecla apertada agora. Devolve se o microfone fica aberto neste quadro.
+    fn step(&mut self, active: bool, down: bool) -> bool {
+        if !active { self.left = 0; return true }
+        self.left = if down { 25 } else { self.left.saturating_sub(1) };
+        self.left > 0
+    }
+}
+/// Lida direto do teclado, sem tomar a tecla do jogo. Vale também para os botões do mouse.
+fn key_down(k: u32) -> bool { k < 256 && unsafe { GetAsyncKeyState(k as i32) } as u16 & 0x8000 != 0 }
+/// A voz já chegou no máximo que o microfone mede: três amostras no topo no mesmo quadro.
+fn clipped(f: &[f32; HOP]) -> bool { f.iter().filter(|v| v.abs() >= 0.99).count() >= 3 }
+
 fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
     let _com = Com::new();
     let (mut voice, mut echo) = (Voice::new(), Echo::new());
@@ -913,6 +932,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
     let mut mixer = Mixer::new();
     let (mut tone, mut fx, mut gate) = (Timbre::new(), Effects::new(), Gate::default());
     let mut app_fx = Effects::new();
+    let mut hold = Hold::default();
     let (mut pads, mut pbuf): (Option<App>, _) = (None, [0f32; HOP]);
     let (mut mic, mut out, mut refr, mut app): (Option<Mic>, Option<Out>, Option<Reference>, Option<App>) = (None, None, None, None);
     let (mut abuf, mut load) = ([0f32; HOP], 0f32);
@@ -961,7 +981,10 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                 tests::inject(f);
                 let raw = *f;
                 let ui = s.ui_alive.load(Relaxed) != 0;
-                if ui { setf(&s.mic_level, rms(f)) }
+                if ui { setf(&s.mic_level, rms(f)); if clipped(f) { s.clipped.fetch_add(1, Relaxed); } }
+                let key = s.talk();
+                let open = hold.step(key.is_some(), key.is_some_and(key_down));
+                s.talking.store((open && key.is_some()) as u32, Relaxed);
                 if let Some(r) = refr.as_mut().filter(|r| !r.bad) { if r.drain().is_err() { die(&c.refr.dead, &mut r.bad) } }
                 let late = echo.process(f, t, refr.as_mut().filter(|r| !r.bad).map(|r| &mut r.e), s.echo.load(Relaxed) != 0);
                 if voice.process(f, &raw, late, s.enabled.load(Relaxed) != 0, getf(&s.intensity), take.as_deref_mut()) {
@@ -972,10 +995,12 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                 tests::live(f);
                 let (p, eq) = s.tone();
                 tone.process(f, p, eq);
+                fx.set_mine(s.mine());
                 fx.process(f, s.effect.load(Relaxed), getf(&s.effect_amount));
                 // O filtro continua rodando no mudo, para a volta sair limpa.
-                let duck = gate.process(f, s.muted.load(Relaxed) != 0, s.duck.load(Relaxed) != 0);
-                if let Some(e) = &mut ear { let mut y = *f; e.loud.process(&mut y, s.voice_gain(), None, 0.); e.tx.push(&y); }
+                let duck = gate.process(f, s.muted.load(Relaxed) != 0 || !open, s.duck.load(Relaxed) != 0);
+                mixer.auto = s.auto_volume.load(Relaxed) != 0;
+                if let Some(e) = &mut ear { let mut y = *f; e.loud.auto = mixer.auto; e.loud.process(&mut y, s.voice_gain(), None, 0.); e.tx.push(&y); }
                 // Desligar o som do app zera o ganho; o Mixer faz a descida e o supervisor remove a captura depois.
                 let gain = if s.app_on.load(Relaxed) != 0 { getf(&s.app_volume) * duck } else { 0. };
                 let pads = pads.as_mut().and_then(|a| {
@@ -986,6 +1011,7 @@ fn audio_thread(s: &'static Shared, c: Arc<Ctl>) {
                     loop { let k = a.rx.pop(&mut abuf); if k == 0 { break } a.fifo.push(&abuf[..k]) }
                     // `false` também cobre o fade final: só vira None quando o quadro já é silêncio puro.
                     let sound = a.fifo.pull(&mut abuf) || abuf.iter().any(|v| *v != 0.);
+                    app_fx.set_mine(s.mine());
                     let sound = app_fx.cast(&mut abuf, sound, s.cast(), getf(&s.effect_amount));
                     mixer.process_with(f, s.voice_gain(), sound.then_some(&abuf), gain, pads);
                     if ui { setf(&s.app_level, rms(&abuf) * gain) }
@@ -1803,6 +1829,25 @@ mod tests {
             (h, n)
         }
     }
+    #[test]
+    fn apertar_para_falar() {
+        let mut h = Hold::default();
+        assert!(h.step(false, false), "desligado: sempre aberto");
+        assert!(!h.step(true, false) && h.step(true, true));
+        let tail = (0..100).take_while(|_| h.step(true, false)).count();
+        assert_eq!(tail, 24, "0,25 s depois de soltar");
+        assert!(!h.step(true, false) && h.step(false, false));
+        assert!(!key_down(crate::shared::NO_KEY) && !key_down(0xFF));
+        let s: Box<Shared> = Box::new(unsafe { std::mem::zeroed() });
+        s.push_talk.store(1, Relaxed);
+        assert_eq!(s.talk(), None, "sem tecla o microfone nao pode ficar preso fechado");
+        s.talk_key.store(0x56, Relaxed);
+        assert_eq!(s.talk(), Some(0x56));
+        let mut f = [0.5f32; HOP];
+        assert!(!clipped(&f));
+        f[10..14].fill(-1.);
+        assert!(clipped(&f));
+    }
     /// Finge que o microfone foi desligado da tomada.
     pub static UNPLUGGED: AtomicBool = AtomicBool::new(false);
     fn setup(null: bool, ui: bool, echo: bool) -> &'static Shared {
@@ -2087,8 +2132,36 @@ mod tests {
         s.effect.store(1, Relaxed);
         take(150);
         let deep = take(2000);
+        // Apertar para falar, com uma tecla que nenhum teclado tem: fechado, aberto enquanto segura, fechado de novo.
+        s.effect.store(0, Relaxed);
+        let key = |up: bool| unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+            assert_eq!(SendInput(&[i], size_of::<INPUT>() as i32), 1);
+        };
+        s.talk_key.store(0xE8, Relaxed);
+        s.push_talk.store(1, Relaxed);
+        take(400);
+        let shut = rms(&take(1000));
+        key(false);
+        take(150);
+        let (held, on) = (rms(&take(1500)), s.talking.load(Relaxed));
+        key(true);
+        take(500);
+        let (loose, off) = (rms(&take(1000)), s.talking.load(Relaxed));
+        s.push_talk.store(0, Relaxed);
+        take(150);
+        // Volume automatico no motor: a voz de teste vai para perto de -18 dBFS.
+        s.auto_volume.store(1, Relaxed);
+        take(2500);
+        let even = rms(&take(2000));
+        s.auto_volume.store(0, Relaxed);
+        println!("tecla solta {shut:.6}, segurando {held:.4}, solta {loose:.6}; volume automatico {even:.4}");
+        assert!(shut < 1e-6 && held > 0.01 && loose < 1e-6 && (on, off) == (1, 0), "apertar para falar");
+        assert!((0.03..0.3).contains(&even), "volume automatico");
         // O efeito so chega aos sons com o botao ligado: Grave a 60% desce 700 Hz para uns 549.
         s.muted.store(1, Relaxed);
+        s.effect.store(1, Relaxed);
         e.sound(super::super::sounds::Cmd::Play { pad: crate::sons::Pad { id: 2, file: "som-tom.wav".into(), ..Default::default() }, call: true });
         let hz = |v: &[f32]| v.windows(2).filter(|w| w[0] < 0. && w[1] >= 0.).count() as f32 / (v.len() as f32 / 48_000.);
         take(700);

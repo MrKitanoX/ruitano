@@ -55,7 +55,12 @@ impl Model {
             else if self.cfg.enabled { ("Voz limpa", "O filtro está ligado.", true) }
             else { ("Filtro desligado", "O ruído passa junto com a sua voz.", false) };
         let meter = !(stopped || blocked || nomic);
-        let sub = if good { hearing(&self.lists().ears) } else { None }.unwrap_or_else(|| sub.to_string());
+        let live = meter && !nocable && !muted && self.status() != Status::Starting;
+        let sub = if live && self.live.clip.load(Relaxed) { Some("Sua voz está estourando no microfone.".to_string()) }
+            else if let (true, Some(k)) = (live, self.sh.talk()) {
+                Some(if self.sh.talking.load(Relaxed) != 0 { "Falando. Solte a tecla para fechar.".to_string() } else if k == crate::shared::NO_KEY { "Microfone fechado, esperando a lista de teclas.".into() } else { format!("Fechado. Segure {} para falar.", sys::key_name(k)) })
+            }
+            else if good { hearing(&self.lists().ears) } else { None }.unwrap_or_else(|| sub.to_string());
         if good { Hero { title, sub, bg: p.hero_on, fg: p.hero_on_fg, fg2: p.hero_on_fg2, raw: p.hero_on_raw, meter } }
         else { Hero { title, sub, bg: p.hero_off, fg: p.text, fg2: p.text2, raw: p.off_knob, meter } }
     }
@@ -117,6 +122,7 @@ impl App {
             Tab::Cast => return self.cast_tab(ui, p, hero, &lists),
             Tab::Keys => return self.keys_tab(ui, p, hero),
             Tab::About => return self.about_tab(ui, p, hero),
+            Tab::Profiles => return self.profiles_tab(ui, p, hero),
         }
         let mut changed = self.hero_ui(ui, p, hero);
         self.update_ui(ui, p, false);
@@ -136,10 +142,14 @@ impl App {
         text(ui, if self.m.cfg.enabled { meaning(v) } else { "Vale quando o filtro estiver ligado." }, theme::body(12.5), p.text2, 1);
         ui.add_space(9.0);
         let v = (self.m.cfg.voice_volume * 100.0).round() as u32;
-        label_value(ui, p, "Volume da sua voz", &format!("{v}%"), 14.0);
-        changed |= slider(ui, p, "volume-voz", &mut self.m.cfg.voice_volume, Scale::Gain(VOICE_MIN, VOICE_MAX), true);
-        text(ui, match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 101.. => "Mais alta e mais clara, sem estourar.", _ => "Dois cliques na barra voltam para 100%." }, theme::body(12.5), p.text2, 1);
-        ui.add_space(12.0);
+        let auto = self.m.cfg.auto_volume;
+        label_value(ui, p, "Volume da sua voz", &if auto { "Automático".into() } else { format!("{v}%") }, 14.0);
+        // mexer na barra e escolher o volume a mao
+        if slider(ui, p, "volume-voz", &mut self.m.cfg.voice_volume, Scale::Gain(VOICE_MIN, VOICE_MAX), !auto) { self.m.cfg.auto_volume = false; changed = true; }
+        if self.m.live.clip.load(Relaxed) { text(ui, "Estourando: abaixe o volume do microfone no Windows.", theme::body(12.5), p.warn_fg, 1); }
+        else { text(ui, if auto { "O RUITANO cuida do volume. Mexa na barra para escolher." } else { match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 101.. => "Mais alta e mais clara, sem estourar.", _ => "Dois cliques na barra voltam para 100%." } }, theme::body(12.5), p.text2, 1); }
+        ui.add_space(2.0);
+        changed |= switch_row(ui, p, "volume-automatico", "Volume automático", "Deixa sua voz sempre na mesma altura.", &mut self.m.cfg.auto_volume);
         line(ui, p);
         self.voice_ui(ui, p, false);
         line(ui, p);
@@ -166,6 +176,8 @@ impl App {
             line(ui, p);
         }
 
+        self.profiles_row(ui, p);
+        line(ui, p);
         if switch_row(ui, p, "autostart", "Iniciar com o Windows", "", &mut self.m.cfg.autostart) {
             self.m.set_autostart(self.m.cfg.autostart);
             changed = true;

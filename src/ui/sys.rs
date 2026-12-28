@@ -90,6 +90,21 @@ mod imp {
     }
     /// Letra ou numero sem Ctrl, Alt ou Win deixaria de funcionar no PC inteiro.
     pub fn key_ok(k: u32) -> bool { k >> 16 & 0b1011 != 0 || matches!(k & 0xFFFF, 0x70..=0x87 | 0x60..=0x6F | 0xA6..=0xB7 | 0x13 | 0x91) }
+    impl Keys {
+        /// Uma tecla sozinha, ou um botao do mouse: para segurar enquanto fala. Vale tambem Ctrl, Alt e Shift, de cada lado.
+        pub fn poll_one(&mut self) -> Pressed {
+            let mut got = Pressed::None;
+            for vk in (4..7).chain(8..255usize) {
+                if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) { continue; }
+                let s = state(vk);
+                let hit = s & 0x8001 != 0 && !self.0[vk];
+                self.0[vk] = s & 0x8000 != 0;
+                // o AltGr aperta tambem o Ctrl esquerdo: vale o ultimo
+                if hit { got = if vk == 0x1B { Pressed::Cancel } else { Pressed::Key(vk as u32) }; }
+            }
+            got
+        }
+    }
     /// Ninguem mais usa? Registra e solta.
     pub fn key_free(k: u32) -> bool {
         unsafe {
@@ -102,7 +117,7 @@ mod imp {
         let mut s = String::new();
         for (m, n) in [(8, "Win + "), (2, "Ctrl + "), (1, "Alt + "), (4, "Shift + ")] { if k >> 16 & m != 0 { s += n; } }
         let vk = k & 0xFFFF;
-        let fixed = [(0x08, "Backspace"), (0x09, "Tab"), (0x0D, "Enter"), (0x13, "Pause"), (0x14, "Caps Lock"), (0x1B, "Esc"), (0x20, "Espaço"), (0x21, "Page Up"), (0x22, "Page Down"), (0x23, "End"), (0x24, "Home"),
+        let fixed = [(0x04, "Mouse do meio"), (0x05, "Mouse lateral 1"), (0x06, "Mouse lateral 2"), (0xA0, "Shift esquerdo"), (0xA1, "Shift direito"), (0xA2, "Ctrl esquerdo"), (0xA3, "Ctrl direito"), (0xA4, "Alt esquerdo"), (0xA5, "Alt direito"), (0x08, "Backspace"), (0x09, "Tab"), (0x0D, "Enter"), (0x13, "Pause"), (0x14, "Caps Lock"), (0x1B, "Esc"), (0x20, "Espaço"), (0x21, "Page Up"), (0x22, "Page Down"), (0x23, "End"), (0x24, "Home"),
             (0x25, "Esquerda"), (0x26, "Cima"), (0x27, "Direita"), (0x28, "Baixo"), (0x2C, "Print Screen"), (0x2D, "Insert"), (0x2E, "Delete"), (0x5D, "Menu"), (0x6A, "Num *"), (0x6B, "Num +"), (0x6C, "Num ."), (0x6D, "Num -"), (0x6E, "Num ,"), (0x6F, "Num /"),
             (0x90, "Num Lock"), (0x91, "Scroll Lock"), (0xAD, "Mudo do Windows"), (0xAE, "Volume -"), (0xAF, "Volume +"), (0xB0, "Próxima faixa"), (0xB1, "Faixa anterior"), (0xB2, "Parar mídia"), (0xB3, "Tocar/Pausar")];
         match vk {
@@ -304,7 +319,7 @@ mod imp {
     pub fn pick_files(_: bool) -> Vec<std::path::PathBuf> { Vec::new() }
     pub struct Keys;
     pub enum Pressed { None, Cancel, Key(u32) }
-    impl Keys { pub fn new() -> Self { Self } pub fn poll(&mut self) -> Pressed { Pressed::None } }
+    impl Keys { pub fn new() -> Self { Self } pub fn poll(&mut self) -> Pressed { Pressed::None } pub fn poll_one(&mut self) -> Pressed { Pressed::None } }
     pub fn key_ok(_: u32) -> bool { true }
     pub fn key_free(_: u32) -> bool { true }
     pub fn key_name(k: u32) -> String { format!("Tecla {k}") }

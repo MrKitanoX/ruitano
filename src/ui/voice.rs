@@ -58,6 +58,7 @@ impl App {
         let desc = match sh.listen_state.load(Relaxed) {
             2 if on => "Não deu para tocar. Veja se há um fone ligado.",
             _ if on && sh.muted.load(Relaxed) != 0 => "Seu microfone está mudo.",
+            _ if on && sh.talk().is_some() && sh.talking.load(Relaxed) == 0 => "Segure a tecla de falar para se ouvir.",
             _ if on => "Você está se ouvindo, com um pequeno atraso.",
             _ => "Use fone. Na caixa de som dá microfonia.",
         };

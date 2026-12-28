@@ -30,7 +30,7 @@ const WM_OPEN_UI: u32 = WM_APP + 2;
 const WM_ASK: u32 = WM_APP + 3;
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(usize)]
-pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, /** tecla de um efeito: liga, ou desliga se já é ele */ EffectKey }
+pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, /** tecla de um efeito: liga, ou desliga se já é ele */ EffectKey, Profile }
 const HOTKEY: i32 = 0x100;
 const TIMER: usize = 1;
 const CMD_OPEN: usize = 1;
@@ -40,6 +40,8 @@ const CMD_QUIT: usize = 4;
 const CMD_MUTE: usize = 5;
 const CMD_STOP: usize = 6;
 const CMD_EFFECT: usize = 7;
+/// daqui para cima: o perfil com este número a mais
+const CMD_PROFILE: usize = 1000;
 
 // ---------------------------------------------------------------- instância única
 
@@ -81,6 +83,7 @@ fn parse(args: &[String], board: impl Fn() -> Board) -> Option<Vec<(Ask, u32)>> 
     for (i, a) in args.iter().enumerate() {
         let (ask, n) = match a.as_str() {
             "--tocar" => match next(i).and_then(|s| board().find(s).map(|p| p.id)) { Some(id) => (Ask::Play, id), None => { any = true; continue } },
+            "--perfil" => match next(i).and_then(|s| board().find_profile(s).map(|p| p.id)) { Some(id) => (Ask::Profile, id), None => { any = true; continue } },
             "--parar" => (Ask::StopAll, 0),
             "--mudo" => (Ask::Mute, 0),
             "--filtro" => (Ask::Filter, 0),
@@ -256,8 +259,13 @@ fn face(s: &Shared) -> (String, bool) {
     let t = tip_text(s);
     let runs = matches!(Status::from_u32(s.status.load(Relaxed)), Status::Running | Status::Bypass);
     let muted = s.muted.load(Relaxed) != 0;
+    let mut t = t.to_string();
     // Mudo, ninguém ouve o efeito.
-    (match effect_name(s).filter(|_| runs && !muted) { Some(e) => format!("{t}, efeito {e}"), None => t.into() }, muted)
+    if runs && !muted {
+        if s.talk().is_some() { t += ", apertar para falar"; }
+        if let Some(e) = effect_name(s) { t += &format!(", efeito {e}"); }
+    }
+    (t, muted)
 }
 fn tip_text(s: &Shared) -> &'static str {
     match Status::from_u32(s.status.load(Relaxed)) {
@@ -275,11 +283,15 @@ fn tip_text(s: &Shared) -> &'static str {
 }
 
 impl Tray {
+    /// A tecla de falar, para a thread de áudio ler.
+    fn talk(b: &Board) -> u32 { if b.disk == Disk::Unread { shared::NO_KEY } else { b.talk } }
     fn new(s: &'static Shared) -> Self {
+        let board = Board::load();
+        s.talk_key.store(Self::talk(&board), Relaxed);
         Self {
             s, hwnd: Default::default(), icon: RefCell::new(Icon::load()), icon_mute: RefCell::new(Icon::mute()), added: Cell::new(false), tip: Default::default(), child: RefCell::new(None),
             fast: Cell::new(None), taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }, menu_open: Cell::new(false),
-            engine: RefCell::new(None), board: RefCell::new(Board::load()), keys: Default::default(),
+            engine: RefCell::new(None), board: RefCell::new(board), keys: Default::default(),
         }
     }
     fn data(&self) -> NOTIFYICONDATAW {
@@ -366,6 +378,13 @@ impl Tray {
                 let _ = AppendMenuW(m, MF_STRING | check(self.s.muted.load(Relaxed) != 0), CMD_MUTE, w!("Microfone mudo"));
                 if let Some(e) = effect_name(self.s) { let _ = AppendMenuW(m, MF_STRING | MF_CHECKED, CMD_EFFECT, &HSTRING::from(format!("Efeito de voz: {e}"))); }
                 if self.s.playing.iter().any(|p| p.load(Relaxed) != 0) { let _ = AppendMenuW(m, MF_STRING, CMD_STOP, w!("Parar os sons")); }
+                let b = self.board.borrow();
+                if !b.profiles.is_empty() { if let Ok(sub) = CreatePopupMenu() {
+                    let now = Config::load().settings();
+                    for p in &b.profiles { let _ = AppendMenuW(sub, MF_STRING | check(p.set == now), CMD_PROFILE + p.id as usize, &HSTRING::from(p.name.replace('&', "&&"))); }
+                    let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Perfis"));
+                } }
+                drop(b);
                 let _ = AppendMenuW(m, MF_STRING | check(autostart_enabled()), CMD_AUTOSTART, w!("Iniciar com o Windows"));
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
                 let _ = AppendMenuW(m, MF_STRING, CMD_QUIT, w!("Sair"));
@@ -389,12 +408,13 @@ impl Tray {
             for i in 0..keys.len() { let _ = UnregisterHotKey(h, HOTKEY + i as i32); }
             keys.clear();
             let acts = b.keys.iter().zip(ACTS).map(|(k, a)| (*k, match a.0 { Act::Mute => Ask::Mute, Act::Stop => Ask::StopAll, Act::Effect => Ask::ToggleEffect, Act::Filter => Ask::Filter }, 0));
-            for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
+            for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.profiles.iter().map(|p| (p.key, Ask::Profile, p.id))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
                 let ok = self.take_key(keys.len(), k);
                 keys.push(Key { ask, n, code: k, ok });
             }
         }
         self.s.set_keys_bad(keys.iter().filter(|k| !k.ok).map(|k| k.code));
+        self.s.talk_key.store(Self::talk(&b), Relaxed);
     }
     /// O outro programa pode ter fechado: tenta as que faltam.
     fn retry_keys(&self) {
@@ -405,7 +425,7 @@ impl Tray {
     }
     fn sound(&self, c: Sound) { if let Some(e) = &*self.engine.borrow() { e.sound(c) } }
     fn ask(&self, a: usize, n: u32) {
-        const A: [Ask; 10] = [Ask::Play, Ask::Preview, Ask::StopOne, Ask::StopAll, Ask::Mute, Ask::Filter, Ask::Effect, Ask::ToggleEffect, Ask::Reload, Ask::EffectKey];
+        const A: [Ask; 11] = [Ask::Profile, Ask::Play, Ask::Preview, Ask::StopOne, Ask::StopAll, Ask::Mute, Ask::Filter, Ask::Effect, Ask::ToggleEffect, Ask::Reload, Ask::EffectKey];
         let Some(a) = A.into_iter().find(|x| *x as usize == a) else { return };
         match a {
             Ask::Play | Ask::Preview => { let p = self.board.borrow().pad(n).cloned(); if let Some(pad) = p { self.sound(Sound::Play { pad, call: a == Ask::Play }) } }
@@ -422,6 +442,10 @@ impl Tray {
                 pick_effect(c, a, n);
                 self.s.effect.store(if c.effect_on { efeitos::index_of(&c.effect) } else { 0 }, Relaxed);
             }),
+            Ask::Profile => {
+                let set = self.board.borrow().profile(n).map(|p| p.set.clone());
+                if let Some(set) = set { self.save(|c| { c.wear(&set); self.s.apply(c); }); self.update_tip(); }
+            }
             // tem dois números: atendido na mensagem
             Ask::Seek => {}
             Ask::Reload => { *self.board.borrow_mut() = Board::load(); self.bind() }
@@ -449,6 +473,7 @@ impl Tray {
             CMD_EFFECT => { self.ask(Ask::ToggleEffect as usize, 0); self.update_tip(); }
             CMD_STOP => self.ask(Ask::StopAll as usize, 0),
             CMD_QUIT => self.quit(),
+            _ if id > CMD_PROFILE => self.ask(Ask::Profile as usize, (id - CMD_PROFILE) as u32),
             _ => {}
         }
     }
@@ -666,6 +691,9 @@ mod tests {
         assert_eq!(face(&s), ("RUITANO: filtro ligado".into(), false));
         s.effect.store(5, Relaxed);
         assert_eq!(face(&s), ("RUITANO: filtro ligado, efeito Robô".into(), false));
+        s.push_talk.store(1, Relaxed);
+        s.talk_key.store(0x56, Relaxed);
+        assert_eq!(face(&s).0, "RUITANO: filtro ligado, apertar para falar, efeito Robô");
         s.muted.store(1, Relaxed);
         assert_eq!(face(&s), ("RUITANO: microfone mudo".into(), true));
         for px in [16u32, 20, 24, 32, 48] {
@@ -736,7 +764,8 @@ mod tests {
         if std::env::var("NITIDO_INSTANCE").unwrap_or_default().is_empty() { return; }
         let s = shared::open();
         let k = 0x7_0086; // Ctrl + Alt + Shift + F23
-        Board { keys: [k, 0, 0, 0], ..Default::default() }.save().unwrap();
+        let jogo = Config { effect: "minha".into(), effect_on: true, my_voice: [3., 0., 0., 0., 0.5], push_talk: true, ..Default::default() }.settings();
+        Board { keys: [k, 0, 0, 0], talk: 0xE8, profiles: vec![crate::sons::Profile { id: 4, name: "Jogo".into(), key: 0, set: jogo.clone() }], ..Default::default() }.save().unwrap();
         unsafe {
             let class = class_name();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() });
@@ -767,6 +796,12 @@ mod tests {
             let on = v(&s.enabled);
             run(&["--filtro"]);
             assert_ne!(v(&s.enabled), on);
+            assert_eq!((v(&s.talk_key), s.talk()), (0xE8, None));
+            Config { mic_id: Some("meu".into()), ..Config::load() }.save().unwrap();
+            assert!(run(&["--perfil", "jogo"]) && run(&["--perfil", "nenhum desses"]));
+            let c = Config::load();
+            assert_eq!((c.settings() == jogo, c.mic_id.as_deref(), v(&s.effect), s.mine()[0], s.talk()), (true, Some("meu"), 18, 3., Some(0xE8)), "perfil");
+            t.command(CMD_PROFILE + 4);
             assert!(run(&["--tocar", "nao existe"]) && run(&["--parar"]));
             Board::default().save().unwrap();
             send(Ask::Reload, 0);

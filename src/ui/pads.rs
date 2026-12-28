@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU32, Orderi
 
 /// De quem e a tecla que esta sendo definida.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Slot { Act(usize), Effect(usize), Pad(u32) }
+pub enum Slot { Act(usize), Effect(usize), Pad(u32), Profile(u32), /** segurar para falar */ Talk }
 enum Done { Paths(Vec<PathBuf>), Sound(u32, String, Option<(String, f32, f32)>), Picture(u32, Option<String>), Peaks(u32, Option<(Vec<f32>, f32)>) }
 
 #[derive(Default)]
@@ -33,6 +33,8 @@ impl Pads {
     pub fn open(&mut self, id: Option<u32>) { self.edit = id; }
     #[cfg(test)]
     pub fn query(&self) -> &str { &self.find }
+    /// Nenhuma tecla sendo definida.
+    pub fn idle(&self) -> bool { self.capture.is_none() }
     pub fn leave(&mut self) { (self.edit, self.sure, self.capture, self.refused, self.problem) = (None, false, None, None, None); }
     fn spawn(&self, ctx: &egui::Context, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
         let (inbox, busy, ctx) = (self.inbox.clone(), self.busy.clone(), ctx.clone());
@@ -159,21 +161,21 @@ impl App {
         let Some((slot, keys)) = &mut self.pads.capture else { return };
         let slot = *slot;
         ctx.request_repaint_after(Duration::from_millis(25));
-        let k = match keys.poll() { sys::Pressed::None => return, sys::Pressed::Cancel => { self.pads.capture = None; return } sys::Pressed::Key(k) => k };
+        let k = match if slot == Slot::Talk { keys.poll_one() } else { keys.poll() } { sys::Pressed::None => return, sys::Pressed::Cancel => { self.pads.capture = None; return } sys::Pressed::Key(k) => k };
         self.pads.capture = None;
         self.set_key(slot, k);
     }
-    fn key_of(&self, s: Slot) -> u32 { match s { Slot::Act(i) => self.m.board.keys[i], Slot::Effect(i) => self.m.board.effect_key(EFFECTS[i].0), Slot::Pad(id) => self.m.board.pad(id).map_or(0, |p| p.key) } }
+    fn key_of(&self, s: Slot) -> u32 { match s { Slot::Talk => self.m.board.talk, Slot::Profile(id) => self.m.board.profile(id).map_or(0, |p| p.key), Slot::Act(i) => self.m.board.keys[i], Slot::Effect(i) => self.m.board.effect_key(EFFECTS[i].0), Slot::Pad(id) => self.m.board.pad(id).map_or(0, |p| p.key) } }
     fn set_key(&mut self, s: Slot, k: u32) {
         self.pads.refused = None;
         if k == self.key_of(s) { return; }
         let no = if k == 0 { None }
-            else if !sys::key_ok(k) { Some(format!("{} sozinha atrapalharia a digitação. Junte Ctrl ou Alt, ou use F1 a F24.", sys::key_name(k))) }
+            else if s != Slot::Talk && !sys::key_ok(k) { Some(format!("{} sozinha atrapalharia a digitação. Junte Ctrl ou Alt, ou use F1 a F24.", sys::key_name(k))) }
             else if let Some(o) = self.m.board.owner(k) { Some(format!("{} já está em “{o}”.", sys::key_name(k))) }
-            else if !sys::key_free(k) { Some(format!("{} já é usada pelo Windows ou por outro programa.", sys::key_name(k))) }
+            else if s != Slot::Talk && !sys::key_free(k) { Some(format!("{} já é usada pelo Windows ou por outro programa.", sys::key_name(k))) }
             else { None };
         if let Some(t) = no { self.pads.refused = Some((s, t)); return; }
-        match s { Slot::Act(i) => self.m.board.keys[i] = k, Slot::Effect(i) => { let id = EFFECTS[i].0.to_string(); if k == 0 { self.m.board.effect_keys.remove(&id); } else { self.m.board.effect_keys.insert(id, k); } } Slot::Pad(id) => if let Some(p) = self.m.board.pads.iter_mut().find(|p| p.id == id) { p.key = k } }
+        match s { Slot::Talk => self.m.board.talk = k, Slot::Profile(id) => if let Some(p) = self.m.board.profiles.iter_mut().find(|p| p.id == id) { p.key = k; }, Slot::Act(i) => self.m.board.keys[i] = k, Slot::Effect(i) => { let id = EFFECTS[i].0.to_string(); if k == 0 { self.m.board.effect_keys.remove(&id); } else { self.m.board.effect_keys.insert(id, k); } } Slot::Pad(id) => if let Some(p) = self.m.board.pads.iter_mut().find(|p| p.id == id) { p.key = k } }
         self.m.board_now();
     }
     /// Nome a esquerda; tecla, "Definir" e o X para tirar a direita.
@@ -199,7 +201,7 @@ impl App {
             ui.memory_mut(|m| if let Some(f) = m.focused() { m.surrender_focus(f) });
             ui.ctx().request_repaint();
         }
-        if on { text(ui, "Aperte no teclado ou no Stream Deck. Esc cancela.", theme::body(12.5), p.text2, 1); ui.add_space(8.0); }
+        if on { text(ui, if s == Slot::Talk { "Aperte uma tecla ou um botão lateral do mouse. Esc cancela." } else { "Aperte no teclado ou no Stream Deck. Esc cancela." }, theme::body(12.5), p.text2, 1); ui.add_space(8.0); }
         if let Some((_, t)) = self.pads.refused.as_ref().filter(|r| r.0 == s) { hint(ui, p, t); ui.add_space(8.0); }
         else if !on && self.m.sh.key_bad(k) { hint(ui, p, &format!("{} não está funcionando: outro programa pegou essa tecla. Feche-o ou escolha outra.", sys::key_name(k))); ui.add_space(8.0); }
     }

@@ -1,11 +1,11 @@
 //! As abas: barra, cabecalho de cada uma e as telas Efeitos, Atalhos e Sobre. Voz fica em `view.rs`, Transmitir em `pads.rs`.
 use super::{sys, theme::{self, Pal}, view::{hint, label_value, line, text}, widgets::*, App};
-use crate::{dsp::efeitos::{self, EFFECTS, ORDER}, sons::ACTS};
+use crate::{dsp::efeitos::{self, EFFECTS, MINE, ORDER}, sons::ACTS};
 use egui::{pos2, vec2, Align2, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tab { Voice, Tone, Effects, Cast, Keys, About }
+pub enum Tab { Voice, Tone, Effects, Cast, Keys, About, /** dentro de Voz, sem lugar na barra */ Profiles }
 pub const TABS: [(Tab, &str); 6] = [(Tab::Voice, "Voz"), (Tab::Tone, "Timbre"), (Tab::Effects, "Efeitos"), (Tab::Cast, "Transmitir"), (Tab::Keys, "Atalhos"), (Tab::About, "Sobre")];
 pub const BAR: f32 = 40.0;
 /// Espaco entre os cartoes das grades, que tem tres colunas.
@@ -35,17 +35,18 @@ impl App {
         for ((t, name), w) in TABS.into_iter().zip(ws) {
             let q = Rect::from_min_max(pos2(x, r.top()), pos2(x + w, r.bottom()));
             let o = ui.interact(q.expand2(vec2(gap / 2.0 - 1.0, 0.0)), Id::unique(("aba", name)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            let on = self.tab == t;
+            let on = self.tab == t || (self.tab == Tab::Profiles && t == Tab::Voice);
             ui.painter().text(pos2(x, q.center().y), Align2::LEFT_CENTER, name, theme::strong(13.5), if on || o.hovered() { h.fg } else { h.fg2 });
             if on { ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.bottom() - 3.0), pos2(x + w, r.bottom())), 1.5, h.fg); }
             focus_ring(ui, &o, q.shrink2(vec2(0.0, 7.0)).expand2(vec2(3.0, 0.0)), 5.0, if p.dark || h.bg != p.hero_on { p.focus } else { h.fg });
-            if o.clicked() && !on { self.go(t); }
+            if o.clicked() && self.tab != t { self.go(t); }
             x += w + gap;
         }
     }
     pub(super) fn go(&mut self, t: Tab) {
         self.tab = t;
         self.pads.leave();
+        self.sure = None;
         self.m.live.watch.store(t == Tab::Cast, Relaxed);
         self.m.live.apps_open.store(false, Relaxed);
     }
@@ -71,14 +72,14 @@ impl App {
         let on = self.m.cfg.effect_on;
         let cur = if on { efeitos::index_of(&self.m.cfg.effect) as usize } else { 0 };
         let mut changed = false;
-        if self.head(ui, p, h, "Efeitos de voz", &if cur == 0 { "Nenhum. Sua voz está natural.".to_string() } else { format!("{} ligado. {}.", EFFECTS[cur].1, EFFECTS[cur].2) }, (cur != 0).then_some("Tirar")) {
+        if self.head(ui, p, h, "Efeitos de voz", &if cur == 0 { "Nenhum. Sua voz está natural.".to_string() } else if cur == MINE { "Ligada a voz que você montou.".into() } else { format!("{} ligado. {}.", EFFECTS[cur].1, EFFECTS[cur].2) }, (cur != 0).then_some("Tirar")) {
             self.m.cfg.effect_on = false;
             changed = true;
         }
         ui.add_space(14.0);
         self.live_ui(ui, p);
         let w = (ui.available_width() - PAD * 2.0 - GAP * 2.0) / 3.0;
-        for row in 0..EFFECTS.len().div_ceil(3) {
+        for row in 0..ORDER.len().div_ceil(3) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0 + GAP), Sense::hover());
             for col in 0..3 {
                 let Some(&i) = ORDER.get(row * 3 + col) else { break };
@@ -103,14 +104,17 @@ impl App {
                 }
             }
         }
+        changed |= self.mine_card(ui, p, cur == MINE);
         ui.add_space(8.0);
+        if cur == MINE { changed |= self.mine_ui(ui, p); } else {
         label_value(ui, p, "Força", &format!("{}%", (self.m.cfg.effect_amount * 100.0).round()), 14.0);
         changed |= slider(ui, p, "forca-efeito", &mut self.m.cfg.effect_amount, Scale::Linear(1.0), cur != 0);
         text(ui, if cur == 0 { "Escolha um efeito para ajustar." } else { "Todo mundo na call ouve você assim." }, theme::body(12.5), p.text2, 1);
+        }
         ui.add_space(8.0);
         if cur != 0 {
             line(ui, p);
-            self.key_row(ui, p, super::pads::Slot::Effect(cur), &format!("Tecla de {}", EFFECTS[cur].1));
+            self.key_row(ui, p, super::pads::Slot::Effect(cur), &if cur == MINE { "Tecla da minha voz".to_string() } else { format!("Tecla de {}", EFFECTS[cur].1) });
         } else { ui.add_space(4.0); }
         line(ui, p);
         self.test_ui(ui, p, false);
@@ -120,8 +124,44 @@ impl App {
         if changed { self.m.changed(); }
     }
 
+    /// Cartao largo do efeito que a pessoa monta.
+    fn mine_card(&mut self, ui: &mut Ui, p: &Pal, sel: bool) -> bool {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+        let q = r.shrink2(vec2(PAD, 0.0));
+        let o = ui.interact(q, Id::unique(("efeito", EFFECTS[MINE].0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let (bg, fg, ink) = if sel { (p.on, p.on_knob, p.on_knob) } else { (if o.hovered() { p.hover } else { p.field }, p.text, p.text2) };
+        ui.painter().rect(q, 10.0, bg, Stroke::new(1.0, if sel { p.on } else { p.line }), StrokeKind::Inside);
+        wave(ui, Rect::from_min_size(pos2(q.right() - 104.0, q.center().y - 14.0), vec2(92.0, 28.0)), MINE, ink);
+        put(ui.painter(), pos2(q.left() + 12.0, q.top() + 11.0), galley(ui, EFFECTS[MINE].1, theme::strong(14.0), fg, q.width() - 130.0, 1));
+        put(ui.painter(), pos2(q.left() + 12.0, q.top() + 32.0), galley(ui, "Monte a sua. Ela fica guardada.", theme::body(12.5), ink, q.width() - 130.0, 1));
+        focus_ring(ui, &o, q, 10.0, p.focus);
+        if o.clicked() { self.m.cfg.effect_on = true; self.m.cfg.effect = EFFECTS[MINE].0.into(); }
+        o.clicked()
+    }
+    fn mine_ui(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        let mut changed = false;
+        let half = |v: f32| format!("{:+}", v).replace('.', ",").replace('-', "−");
+        for (i, (id, name, low, high)) in [("minha-tom", "Tom", "mais grave", "mais agudo"), ("minha-corpo", "Garganta", "maior", "menor"), ("minha-tremor", "Tremor", "", ""), ("minha-rouca", "Rouquidão", "", ""), ("minha-eco", "Eco", "", "")].into_iter().enumerate() {
+            let v = &mut self.m.cfg.my_voice[i];
+            let max = crate::config::MY_RANGE[i].1;
+            let s = if i > 1 { format!("{}%", (*v * 100.0).round()) } else if *v == 0.0 { "a sua".into() } else { format!("{}, {}", half(*v), if *v < 0.0 { low } else { high }) };
+            label_value(ui, p, name, &s, 14.0);
+            changed |= slider(ui, p, id, v, if i > 1 { Scale::Linear(max) } else { Scale::Db(max) }, true);
+            ui.add_space(4.0);
+        }
+        text(ui, "Garganta menor afina a voz sem mudar o tom; maior engrossa. Dois cliques em Tom ou Garganta voltam para a sua.", theme::body(12.5), p.text2, 3);
+        changed
+    }
+
     pub(super) fn keys_tab(&mut self, ui: &mut Ui, p: &Pal, h: &super::view::Hero) {
         self.head(ui, p, h, "Atalhos", "Valem em qualquer programa ou jogo.", None);
+        if switch_row(ui, p, "apertar-para-falar", "Apertar para falar", "O microfone só abre enquanto você segura a tecla. Ela continua funcionando no jogo.", &mut self.m.cfg.push_talk) { self.m.changed(); }
+        if self.m.cfg.push_talk {
+            self.key_row(ui, p, super::pads::Slot::Talk, "Tecla para falar");
+            if self.m.board.talk == 0 { hint(ui, p, "Escolha a tecla. Sem ela, o microfone fica aberto o tempo todo."); ui.add_space(8.0); }
+            else { text(ui, "No Discord, deixe em “Detecção de voz”. Se não funcionar em um jogo aberto como administrador, abra o RUITANO do mesmo jeito.", theme::body(12.5), p.text2, 3); ui.add_space(10.0); }
+        }
+        line(ui, p);
         ui.add_space(6.0);
         for (i, (_, name, _)) in ACTS.into_iter().enumerate() { self.key_row(ui, p, super::pads::Slot::Act(i), name); }
         ui.add_space(6.0);
@@ -130,7 +170,7 @@ impl App {
         text(ui, "Efeitos de voz", theme::strong(14.0), p.text, 1);
         text(ui, "Um toque liga o efeito, outro toque volta à sua voz.", theme::body(12.5), p.text2, 1);
         ui.add_space(4.0);
-        for i in ORDER.into_iter().skip(1) { self.key_row(ui, p, super::pads::Slot::Effect(i), EFFECTS[i].1); }
+        for i in ORDER.into_iter().skip(1).chain([MINE]) { self.key_row(ui, p, super::pads::Slot::Effect(i), EFFECTS[i].1); }
         ui.add_space(6.0);
         line(ui, p);
         ui.add_space(14.0);
@@ -143,6 +183,7 @@ impl App {
         ] { text(ui, s, theme::body(12.5), p.text2, 4); ui.add_space(6.0); }
         ui.add_space(6.0);
         for (_, name, cmd) in ACTS { self.copy_row(ui, p, name, cmd); }
+        for (id, name) in self.m.board.profiles.iter().map(|p| (p.id, p.name.clone())).collect::<Vec<_>>() { self.copy_row(ui, p, &format!("Perfil {name}"), &format!("--perfil {id}")); }
         ui.add_space(6.0);
     }
 
@@ -230,6 +271,7 @@ fn wave(ui: &Ui, r: Rect, i: usize, c: egui::Color32) {
             15 => if k % 2 == 0 { 0.75 * bell } else { 0.25 },
             16 => bell * (0.55 + 0.3 * (x * 2.4).sin()),
             17 => 0.08 + 0.16 * s(3.7),
+            18 => bell * (0.3 + 0.7 * s(1.2)),
             _ => 0.35 + 0.22 * (x * 0.75).sin(),
         };
         let h = (v.clamp(0.0, 1.0) * r.height()).max(2.5);
