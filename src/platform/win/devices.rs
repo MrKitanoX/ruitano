@@ -229,7 +229,7 @@ pub fn list_mics() -> Vec<Device> {
 
 pub fn cable_info() -> CableInfo {
     let _c = Com::new();
-    let none = CableInfo { installed: false, mic_name: String::new(), is_default_output: false, only_comm: false, renamed: None, off: None };
+    let none = CableInfo { installed: false, mic_id: String::new(), mic_name: String::new(), is_default_output: false, only_comm: false, renamed: None, off: None };
     let Ok(en) = enumerator() else { return none };
     let Some(c) = scan(&en).ok().and_then(|s| s.cable) else { return CableInfo { off: find_disabled(&en), ..none } };
     let f = fold(&c.mic_name);
@@ -238,7 +238,7 @@ pub fn cable_info() -> CableInfo {
     // O padrão de comunicações também conta: a voz dos outros iria para o cabo e voltaria para a call.
     let is = |r| default_id(&en, eRender, r) == id;
     let (main, comm) = (is(eConsole) || is(eMultimedia), is(eCommunications));
-    CableInfo { installed: true, mic_name: c.mic_name, is_default_output: main || comm, only_comm: comm && !main, renamed, off: None }
+    CableInfo { installed: true, mic_id: c.mic_id, mic_name: c.mic_name, is_default_output: main || comm, only_comm: comm && !main, renamed, off: None }
 }
 
 #[cfg(test)]

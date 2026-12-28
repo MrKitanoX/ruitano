@@ -39,6 +39,7 @@ const CMD_AUTOSTART: usize = 3;
 const CMD_QUIT: usize = 4;
 const CMD_MUTE: usize = 5;
 const CMD_STOP: usize = 6;
+const CMD_EFFECT: usize = 7;
 
 // ---------------------------------------------------------------- instância única
 
@@ -233,8 +234,10 @@ struct Tray {
     s: &'static Shared,
     hwnd: Cell<HWND>,
     icon: RefCell<Icon>,
+    icon_mute: RefCell<Icon>,
     added: Cell<bool>,
-    tip: Cell<&'static str>,
+    /// o que a bandeja mostra agora: texto e se é o ícone de mudo
+    tip: RefCell<(String, bool)>,
     child: RefCell<Option<Child>>,
     fast: Cell<Option<bool>>,
     taskbar_created: u32,
@@ -247,6 +250,15 @@ struct Tray {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Key { ask: Ask, n: u32, code: u32, ok: bool }
 
+/// Efeito ligado agora.
+fn effect_name(s: &Shared) -> Option<&'static str> { let i = s.effect.load(Relaxed) as usize; efeitos::EFFECTS.get(i).filter(|_| i != 0).map(|e| e.1) }
+fn face(s: &Shared) -> (String, bool) {
+    let t = tip_text(s);
+    let runs = matches!(Status::from_u32(s.status.load(Relaxed)), Status::Running | Status::Bypass);
+    let muted = s.muted.load(Relaxed) != 0;
+    // Mudo, ninguém ouve o efeito.
+    (match effect_name(s).filter(|_| runs && !muted) { Some(e) => format!("{t}, efeito {e}"), None => t.into() }, muted)
+}
 fn tip_text(s: &Shared) -> &'static str {
     match Status::from_u32(s.status.load(Relaxed)) {
         Status::NoCable => "RUITANO: microfone virtual não encontrado",
@@ -265,7 +277,7 @@ fn tip_text(s: &Shared) -> &'static str {
 impl Tray {
     fn new(s: &'static Shared) -> Self {
         Self {
-            s, hwnd: Default::default(), icon: RefCell::new(Icon::load()), added: Cell::new(false), tip: Cell::new(""), child: RefCell::new(None),
+            s, hwnd: Default::default(), icon: RefCell::new(Icon::load()), icon_mute: RefCell::new(Icon::mute()), added: Cell::new(false), tip: Default::default(), child: RefCell::new(None),
             fast: Cell::new(None), taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }, menu_open: Cell::new(false),
             engine: RefCell::new(None), board: RefCell::new(Board::load()), keys: Default::default(),
         }
@@ -274,14 +286,15 @@ impl Tray {
         let mut d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd.get(), uID: 1, ..Default::default() };
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         d.uCallbackMessage = WM_TRAY;
-        d.hIcon = self.icon.borrow().h;
-        for (o, c) in d.szTip[..127].iter_mut().zip(self.tip.get().encode_utf16()) { *o = c; }
+        let (tip, muted) = &*self.tip.borrow();
+        d.hIcon = if *muted { &self.icon_mute } else { &self.icon }.borrow().h;
+        for (o, c) in d.szTip[..127].iter_mut().zip(tip.encode_utf16()) { *o = c; }
         d
     }
     /// No logon o Explorer pode não estar pronto: o timer tenta de novo.
     fn add_icon(&self) {
         unsafe {
-            self.tip.set(tip_text(self.s));
+            self.tip.replace(face(self.s));
             let mut d = self.data();
             let ok = Shell_NotifyIconW(NIM_ADD, &d).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &d).as_bool();
             if ok { d.Anonymous.uVersion = NOTIFYICON_VERSION_4; let _ = Shell_NotifyIconW(NIM_SETVERSION, &d); }
@@ -292,9 +305,9 @@ impl Tray {
         if self.added.replace(false) { unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &self.data()); } }
     }
     fn update_tip(&self) {
-        let t = tip_text(self.s);
-        if self.added.get() && t != self.tip.get() {
-            self.tip.set(t);
+        let t = face(self.s);
+        if self.added.get() && t != *self.tip.borrow() {
+            self.tip.replace(t);
             // Falhou = o Explorer perdeu o ícone; o próximo ciclo recria.
             if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data()) }.as_bool() { self.added.set(false); }
         }
@@ -351,6 +364,7 @@ impl Tray {
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
                 let _ = AppendMenuW(m, MF_STRING | check(self.s.enabled.load(Relaxed) != 0), CMD_FILTER, w!("Filtro de ruído"));
                 let _ = AppendMenuW(m, MF_STRING | check(self.s.muted.load(Relaxed) != 0), CMD_MUTE, w!("Microfone mudo"));
+                if let Some(e) = effect_name(self.s) { let _ = AppendMenuW(m, MF_STRING | MF_CHECKED, CMD_EFFECT, &HSTRING::from(format!("Efeito de voz: {e}"))); }
                 if self.s.playing.iter().any(|p| p.load(Relaxed) != 0) { let _ = AppendMenuW(m, MF_STRING, CMD_STOP, w!("Parar os sons")); }
                 let _ = AppendMenuW(m, MF_STRING | check(autostart_enabled()), CMD_AUTOSTART, w!("Iniciar com o Windows"));
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -408,7 +422,8 @@ impl Tray {
                 pick_effect(c, a, n);
                 self.s.effect.store(if c.effect_on { efeitos::index_of(&c.effect) } else { 0 }, Relaxed);
             }),
-            Ask::Seek => {} // tem dois números: atendido na mensagem
+            // tem dois números: atendido na mensagem
+            Ask::Seek => {}
             Ask::Reload => { *self.board.borrow_mut() = Board::load(); self.bind() }
         }
     }
@@ -431,6 +446,7 @@ impl Tray {
                 self.save(|c| c.autostart = autostart_enabled());
             }
             CMD_MUTE => self.ask(Ask::Mute as usize, 0),
+            CMD_EFFECT => { self.ask(Ask::ToggleEffect as usize, 0); self.update_tip(); }
             CMD_STOP => self.ask(Ask::StopAll as usize, 0),
             CMD_QUIT => self.quit(),
             _ => {}
@@ -450,9 +466,15 @@ impl Tray {
 /// Não usar `LoadIconMetric`: só existe na comctl32 v6 e, sem manifesto, o .exe nem abriria.
 struct Icon { h: HICON, own: bool }
 impl Icon {
+    fn size() -> i32 { unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) } }
+    /// O mesmo desenho em vermelho, com um risco: dá para ver que está mudo sem abrir a janela, e sem depender só da cor.
+    fn mute() -> Self {
+        let px = Self::size().clamp(16, 256);
+        match unsafe { CreateIconFromResourceEx(&mute_image(px as u32), true, 0x0003_0000, px, px, LR_DEFAULTCOLOR) } { Ok(h) => Self { h, own: true }, Err(_) => Self::load() }
+    }
     fn load() -> Self {
         unsafe {
-            let px = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+            let px = Self::size();
             let m = GetModuleHandleW(None).unwrap_or_default();
             match LoadImageW(Some(m.into()), PCWSTR(1 as _), IMAGE_ICON, px, px, LR_DEFAULTCOLOR) {
                 Ok(h) => Self { h: HICON(h.0), own: true },
@@ -463,6 +485,36 @@ impl Icon {
 }
 impl Drop for Icon {
     fn drop(&mut self) { if self.own { unsafe { let _ = DestroyIcon(self.h); } } }
+}
+
+/// Imagem de ícone (cabeçalho, BGRA de baixo para cima e máscara vazia). As medidas são as de `assets/gerar_icone.py`.
+fn mute_image(size: u32) -> Vec<u8> {
+    const K: usize = 6;
+    let n = size as usize;
+    let mut b = Vec::with_capacity(40 + n * n * 5);
+    for v in [40u32, size, size * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] { b.extend(v.to_le_bytes()); }
+    // distância até um traço de ponta redonda
+    let far = |x: f32, y: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+        (x - ax - t * dx).hypot(y - ay - t * dy)
+    };
+    for y in (0..n).rev() { for x in 0..n {
+        let (mut cov, mut ink) = (0, 0);
+        for k in 0..K * K {
+            let at = |p: usize, s: usize| (p as f32 + (s as f32 + 0.5) / K as f32) / size as f32;
+            let (u, v) = (at(x, k % K), at(y, k / K));
+            if ((u - 0.5).abs() - 0.27).max(0.).hypot(((v - 0.5).abs() - 0.27).max(0.)) > 0.23 { continue }
+            cov += 1;
+            let cut = far(u, v, (0.2, 0.2), (0.8, 0.8));
+            let glyph = [((0.5, 0.48), (0.5, 0.74)), ((0.26, 0.56), (0.26, 0.66)), ((0.74, 0.56), (0.74, 0.66)), ((0.49, 0.315), (0.625, 0.19))].iter().any(|(a, c)| far(u, v, *a, *c) < 0.0625);
+            if cut < 0.06 || (glyph && cut > 0.13) { ink += 1 }
+        }
+        let mix = |bg: f32| if cov == 0 { 0 } else { (bg + (255. - bg) * ink as f32 / cov as f32).round() as u8 };
+        b.extend([mix(38.), mix(38.), mix(214.), (cov * 255 / (K * K)) as u8]);
+    } }
+    b.extend(vec![0u8; n.div_ceil(32) * 4 * n]);
+    b
 }
 
 /// Menu escuro quando o Windows está no tema escuro. Funções sem nome público do uxtheme (as mesmas
@@ -504,7 +556,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_WTSSESSION_CHANGE => t.session(wp.0),
         WM_SETTINGCHANGE => follow_dark_theme(false),
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
-            let old = t.icon.replace(Icon::load());
+            let old = (t.icon.replace(Icon::load()), t.icon_mute.replace(Icon::mute()));
             if t.added.get() { let _ = Shell_NotifyIconW(NIM_MODIFY, &t.data()); }
             drop(old); // só depois de a bandeja trocar
         }
@@ -605,6 +657,27 @@ mod tests {
         assert!(on && !autostart_enabled());
         assert_eq!(v, run_command());
         assert!(v.unwrap().starts_with('"'));
+    }
+    #[test]
+    fn bandeja_mostra_mudo_e_efeito() {
+        let s: Box<Shared> = Box::new(unsafe { std::mem::zeroed() });
+        s.enabled.store(1, Relaxed);
+        s.status.store(Status::Running as u32, Relaxed);
+        assert_eq!(face(&s), ("RUITANO: filtro ligado".into(), false));
+        s.effect.store(5, Relaxed);
+        assert_eq!(face(&s), ("RUITANO: filtro ligado, efeito Robô".into(), false));
+        s.muted.store(1, Relaxed);
+        assert_eq!(face(&s), ("RUITANO: microfone mudo".into(), true));
+        for px in [16u32, 20, 24, 32, 48] {
+            let b = mute_image(px);
+            let at = |x: u32, y: u32| { let i = 40 + ((px - 1 - y) * px + x) as usize * 4; [b[i + 2], b[i + 1], b[i], b[i + 3]] };
+            assert_eq!(at(0, 0)[3], 0, "canto transparente");
+            assert_eq!(at(px / 2, 1)[3], 255);
+            assert!(at(px / 2, 1)[0] > 200 && at(px / 2, 1)[1] < 60, "fundo vermelho");
+            assert!(at(px / 4, px / 4)[1] > 150, "risco branco");
+        }
+        let i = Icon::mute();
+        assert!(i.own && !i.h.is_invalid(), "o Windows aceitou o desenho");
     }
     #[test]
     fn mudo_so_se_mantem_depois_de_queda() {

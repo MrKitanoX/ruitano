@@ -1,13 +1,13 @@
 //! As partes da janela, de cima para baixo.
 use super::{tabs::Tab, state::{Cmd, Lists, Model, COLS}, sys, theme::{self, Pal}, widgets::*, App};
-use crate::{config::{VOICE_MAX, VOICE_MIN}, platform::{is_browser, AppInfo, Ask}, shared::Status};
+use crate::{config::{VOICE_MAX, VOICE_MIN}, dsp::efeitos::{self, EFFECTS}, platform::{is_browser, AppInfo, Ask, Listener}, shared::Status};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, Id, Rect, Sense, Shape, Stroke, Ui};
 use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 
-pub struct Hero { title: &'static str, sub: &'static str, pub bg: Color32, pub fg: Color32, pub fg2: Color32, raw: Color32, meter: bool }
+pub struct Hero { title: &'static str, sub: String, pub bg: Color32, pub fg: Color32, pub fg2: Color32, raw: Color32, meter: bool }
 
 struct Notice { title: &'static str, body: String, button: &'static str, act: Act }
-enum Act { Keys, Restart, Privacy, Sound, Comm, Recording, Cable }
+enum Act { Name, Keys, Restart, Privacy, Sound, Comm, Recording, Cable }
 
 fn stem(exe: &str) -> &str { exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe) }
 fn meaning(v: u32) -> &'static str {
@@ -18,6 +18,16 @@ fn meaning(v: u32) -> &'static str {
         65..=89 => "Forte: tira teclado, ventilador e rua. Recomendada.",
         _ => "Máxima: fundo em silêncio. Se a voz soar estranha, diminua.",
     }
+}
+
+/// "Discord e Google Chrome": ate dois nomes, e quantos mais.
+fn names(v: &[&str]) -> String {
+    match v { [] => String::new(), [a] => a.to_string(), [a, b] => format!("{a} e {b}"), [a, b, r @ ..] => format!("{a}, {b} e mais {}", r.len()) }
+}
+/// Quem recebe a voz ja tratada.
+fn hearing(ears: &[Listener]) -> Option<String> {
+    let v: Vec<&str> = ears.iter().filter(|l| l.clean).map(|l| l.title.as_str()).collect();
+    (!v.is_empty()).then(|| format!("{} {} ouvindo você.", names(&v), if v.len() == 1 { "está" } else { "estão" }))
 }
 
 impl Model {
@@ -45,6 +55,7 @@ impl Model {
             else if self.cfg.enabled { ("Voz limpa", "O filtro está ligado.", true) }
             else { ("Filtro desligado", "O ruído passa junto com a sua voz.", false) };
         let meter = !(stopped || blocked || nomic);
+        let sub = if good { hearing(&self.lists().ears) } else { None }.unwrap_or_else(|| sub.to_string());
         if good { Hero { title, sub, bg: p.hero_on, fg: p.hero_on_fg, fg2: p.hero_on_fg2, raw: p.hero_on_raw, meter } }
         else { Hero { title, sub, bg: p.hero_off, fg: p.text, fg2: p.text2, raw: p.off_knob, meter } }
     }
@@ -110,6 +121,7 @@ impl App {
         let mut changed = self.hero_ui(ui, p, hero);
         self.update_ui(ui, p, false);
         self.notices(ui, p, &lists);
+        changed |= self.effect_row(ui, p);
         if self.m.save_failed() {
             ui.add_space(12.0);
             hint(ui, p, "Não consegui salvar suas escolhas. Trocas de microfone ou de aplicativo só valem depois de salvar. Vou tentar de novo.");
@@ -162,6 +174,23 @@ impl App {
         if changed { self.m.changed(); }
     }
 
+    /// So aparece com um efeito ligado: ninguem entra na call com voz de robo sem saber.
+    fn effect_row(&mut self, ui: &mut Ui, p: &Pal) -> bool {
+        let k = efeitos::index_of(&self.m.cfg.effect) as usize;
+        if !self.m.cfg.effect_on || k == 0 { return false; }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, p.on);
+        let w = r.width() - PAD * 2.0 - 84.0 - 12.0;
+        let a = galley(ui, &format!("Efeito ligado: {}", EFFECTS[k].1), theme::strong(14.5), p.on_knob, w, 1);
+        let b = galley(ui, "Todo mundo na call ouve você assim.", theme::body(12.5), p.on_knob, w, 1);
+        put(ui.painter(), pos2(r.left() + PAD, r.top() + 11.0), a);
+        put(ui.painter(), pos2(r.left() + PAD, r.top() + 31.0), b);
+        let q = Rect::from_min_size(pos2(r.right() - PAD - 84.0, r.center().y - 17.0), vec2(84.0, 34.0));
+        if !button(ui, Id::unique("tirar-efeito"), q, "Tirar", p.on, p.on_knob, p.on_knob, p.on_knob) { return false; }
+        self.m.cfg.effect_on = false;
+        true
+    }
+
     fn has_notice(&self, l: &Lists) -> bool {
         let (stopped, blocked, nomic, nocable) = self.m.trouble();
         stopped || blocked || nomic || nocable || l.cable.as_ref().is_some_and(|c| c.is_default_output)
@@ -171,7 +200,7 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if h.meter { 174.0 } else { 92.0 }), Sense::hover());
         ui.painter().rect_filled(r, 0.0, h.bg);
         let t = galley(ui, h.title, theme::title(29.0), h.fg, r.width() - PAD * 2.0 - 84.0, 1);
-        let s = galley(ui, h.sub, theme::body(13.5), h.fg2, r.width() - PAD * 2.0 - 84.0, 2);
+        let s = galley(ui, &h.sub, theme::body(13.5), h.fg2, r.width() - PAD * 2.0 - 84.0, 2);
         put(ui.painter(), pos2(r.left() + PAD - 1.0, r.top() + 10.0), t);
         put(ui.painter(), pos2(r.left() + PAD, r.top() + 50.0), s);
 
@@ -225,6 +254,12 @@ impl App {
                 v.push(Notice { title: "O som do PC está indo para o microfone virtual", body: "Você pode ficar sem ouvir o PC ou a call. No Windows, escolha seu fone ou caixa de som como saída padrão e de comunicações.".into(), button: "Escolher saída", act: Act::Sound });
             }
         }
+        // Quem usa o microfone direto nao passa pelo filtro, nem pelo mudo daqui.
+        let raw: Vec<&str> = lists.ears.iter().filter(|l| !l.clean).map(|l| l.title.as_str()).collect();
+        if let Some(c) = lists.cable.as_ref().filter(|c| c.installed && !raw.is_empty()) {
+            let one = raw.len() == 1;
+            v.push(Notice { title: if one { "Um aplicativo ouve você sem o filtro" } else { "Aplicativos ouvem você sem o filtro" }, body: format!("{} {} direto do seu microfone, sem filtro, efeito ou mudo do RUITANO. Nas configurações de voz, escolha “{}” como microfone.", names(&raw), if one { "pega o som" } else { "pegam o som" }, c.mic_name), button: "Copiar nome", act: Act::Name });
+        }
         let mute = self.m.board.keys[crate::sons::Act::Mute as usize];
         if self.m.sh.key_bad(mute) { v.push(Notice { title: "A tecla de silenciar não funciona agora", body: format!("Outro programa pegou {}. Se você a apertar, seu microfone continua aberto.", sys::key_name(mute)), button: "Ver atalhos", act: Act::Keys }); }
         for (i, n) in v.into_iter().enumerate() {
@@ -241,6 +276,7 @@ impl App {
             let br = Rect::from_min_size(pos2(r.left() + PAD, r.bottom() - 48.0), vec2(bw, 32.0));
             if button(ui, Id::unique(("aviso", n.title)), br, n.button, p.warn_fg, p.warn_bg, p.warn_fg, p.focus) {
                 match n.act {
+                    Act::Name => if let Some(c) = &lists.cable { if sys::copy_text(&c.mic_name) { self.copied = Some(Instant::now()); } },
                     Act::Keys => self.go(Tab::Keys),
                     Act::Restart => self.m.restart_engine(),
                     Act::Privacy => sys::open_settings("ms-settings:privacy-microphone"),

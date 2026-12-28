@@ -217,6 +217,30 @@ mod tests {
         assert_eq!(sh.effect.load(Relaxed), 5, "robo");
         click(&ctx, &mut app, 80.0, 176.0);
         assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (0, "robo"), "normal guarda a escolha");
+        // faixa do efeito na aba Voz, logo abaixo do topo (174 + 30)
+        app.m.cfg.effect_on = true;
+        app.m.changed();
+        app.go(tabs::Tab::Voice);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(sh.effect.load(Relaxed), 5);
+        click(&ctx, &mut app, 340.0, 204.0);
+        assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (0, "robo"), "tirar pela aba Voz");
+        // busca e favoritos
+        app.m.board.pads = ["Buzina", "Risada", "Aplausos", "Tambores"].iter().enumerate().map(|(i, n)| crate::sons::Pad { id: i as u32 + 1, name: n.to_string(), secs: 2.0, ..Default::default() }).collect();
+        app.go(tabs::Tab::Cast);
+        frame(&ctx, &mut app, vec![]);
+        let top = 78.0 + 65.0 + 57.0 + 1.0 + 58.0;
+        let (grid, col) = (top + 46.0 + 66.0, 24.0 + 114.0 + 6.0);
+        click(&ctx, &mut app, col + 19.0, grid + 19.0);
+        assert!(app.m.board.pads[1].fav, "estrela do segundo");
+        assert_eq!(app.m.board.shown("")[0], 2);
+        click(&ctx, &mut app, 24.0 + 19.0, grid + 19.0);
+        assert!(!app.m.board.pads[1].fav, "agora ele e o primeiro");
+        click(&ctx, &mut app, 200.0, top + 18.0);
+        frame(&ctx, &mut app, vec![Event::Text("tamb".into())]);
+        assert_eq!(app.m.board.shown(app.pads.query()), [4]);
+        click(&ctx, &mut app, WIDTH - 24.0 - 19.0, top + 18.0);
+        assert_eq!(app.pads.query(), "", "o X limpa");
         app.m.board.pads = vec![crate::sons::Pad { id: 4, name: "Oi".into(), file: "x.wav".into(), ..Default::default() }];
         for t in [tabs::Tab::Keys, tabs::Tab::About, tabs::Tab::Cast] { app.go(t); frame(&ctx, &mut app, vec![]); }
         app.pads.open(Some(4));

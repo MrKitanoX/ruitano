@@ -6,8 +6,9 @@ pub fn list_mics() -> Vec<Device> {
 pub fn list_apps() -> Vec<AppInfo> {
     [("Spotify.exe", "Spotify", true), ("chrome.exe", "Google Chrome", true), ("vlc.exe", "VLC", false)].iter().enumerate().map(|(i, a)| AppInfo { exe: a.0.into(), title: a.1.into(), pid: i as u32 + 10, playing: a.2 }).collect()
 }
+pub fn listeners(_cable: &str, _mics: &[Device]) -> Vec<Listener> { Vec::new() }
 pub fn cable_info() -> CableInfo {
-    CableInfo { installed: std::env::var_os("NO_CABLE").is_none(), mic_name: "CABLE Output (VB-Audio Virtual Cable)".into(), is_default_output: false, only_comm: false, renamed: Some(false), off: None }
+    CableInfo { mic_id: String::new(), installed: std::env::var_os("NO_CABLE").is_none(), mic_name: "CABLE Output (VB-Audio Virtual Cable)".into(), is_default_output: false, only_comm: false, renamed: Some(false), off: None }
 }
 pub fn rename_cable(_ours: bool) -> bool { false }
 #[derive(Clone, Copy, Debug, PartialEq)]

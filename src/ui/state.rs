@@ -1,6 +1,7 @@
 //! O que a janela sabe: config, memoria compartilhada, listas (lidas em outra thread) e historico do medidor.
 use super::{fake::Fake, sys};
 use crate::{config::Config, platform::{self, Ask, AppInfo, CableInfo, Device}, shared::{getf, Shared, Status}};
+use crate::platform::Listener;
 use crate::sons::{Board, Disk};
 use egui::Context;
 use std::{sync::{atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed}, mpsc, Arc, Mutex}, time::{Duration, Instant}};
@@ -19,6 +20,8 @@ pub struct Lists {
     pub apps: Vec<AppInfo>,
     pub cable: Option<CableInfo>,
     pub blocked: bool,
+    /// quem esta gravando de um microfone agora
+    pub ears: Vec<Listener>,
     pub apps_ready: bool,
     pub autostart: bool,
 }
@@ -209,7 +212,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
     loop {
         let open = l.apps_open.load(Relaxed);
         let mut full = true;
-        match rx.recv_timeout(Duration::from_secs(if open { 2 } else { 5 })) {
+        match rx.recv_timeout(Duration::from_secs(if open { 2 } else { 3 })) {
             Ok(Cmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
             // quit = o usuario pediu para sair pela bandeja: nao ressuscitar o motor
             Ok(Cmd::EnsureEngine) if fake.is_none() && sh.quit.load(Relaxed) == 0 => platform::ensure_engine(),
@@ -243,6 +246,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
                 n.mics = platform::list_mics();
                 n.cable = std::panic::catch_unwind(platform::cable_info).ok();
             }
+            n.ears = n.cable.as_ref().filter(|c| c.installed).map_or_else(Vec::new, |c| platform::listeners(&c.mic_id, &n.mics));
             n
         };
         if l.rename_failed.load(Relaxed) { ctx.request_repaint(); }

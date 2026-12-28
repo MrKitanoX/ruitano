@@ -30,9 +30,11 @@ pub struct Pad {
     pub repeat: bool,
     /// apertar de novo recomeca, em vez de parar
     pub restart: bool,
+    /// fica no comeco da grade
+    pub fav: bool,
 }
 impl Default for Pad {
-    fn default() -> Self { Self { id: 0, name: String::new(), file: String::new(), photo: None, volume: 1., level: 1., secs: 0., start: 0., end: 0., key: 0, repeat: false, restart: false } }
+    fn default() -> Self { Self { id: 0, name: String::new(), file: String::new(), photo: None, volume: 1., level: 1., secs: 0., start: 0., end: 0., key: 0, repeat: false, restart: false, fav: false } }
 }
 /// O menor trecho que da para escolher.
 pub const MIN_CLIP: f32 = 0.2;
@@ -70,6 +72,13 @@ fn path() -> PathBuf { crate::config::Config::path().with_file_name("sons.json")
 pub fn inside(name: &str) -> Option<PathBuf> {
     let plain = !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != "..";
     plain.then(|| dir().join(name))
+}
+/// Para buscar: sem maiusculas nem acentos.
+fn plain(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).filter(|c| !('\u{300}'..='\u{36f}').contains(c)).map(|c| match c {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a', 'é' | 'è' | 'ê' | 'ë' => 'e', 'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o', 'ú' | 'ù' | 'û' | 'ü' => 'u', 'ç' => 'c', c => c,
+    }).collect()
 }
 /// Os arquivos do programa na pasta `sons` ao lado da lista: (nome, caminho).
 fn files(at: &Path) -> impl Iterator<Item = (String, PathBuf)> {
@@ -131,6 +140,18 @@ impl Board {
         Ok(())
     }
     pub fn pad(&self, id: u32) -> Option<&Pad> { self.pads.iter().find(|p| p.id == id) }
+    /// A grade: favoritos primeiro, cada grupo na ordem do usuario. `find` filtra por pedacos do nome, em qualquer ordem.
+    pub fn shown(&self, find: &str) -> Vec<u32> {
+        let find = plain(find);
+        let ok = |p: &&Pad| { let n = plain(&p.name); find.split_whitespace().all(|w| n.contains(w)) };
+        let of = |fav: bool| self.pads.iter().filter(move |p| p.fav == fav).filter(ok).map(|p| p.id);
+        of(true).chain(of(false)).collect()
+    }
+    /// Com quem o som `i` troca de lugar para andar uma casa na grade: o vizinho do mesmo grupo.
+    pub fn beside(&self, i: usize, after: bool) -> Option<usize> {
+        let same = |k: &usize| self.pads[*k].fav == self.pads[i].fav;
+        if after { (i + 1..self.pads.len()).find(same) } else { (0..i).rev().find(same) }
+    }
     /// Numero ou nome (sem diferenciar maiusculas), como vem da linha de comando.
     pub fn find(&self, s: &str) -> Option<&Pad> {
         let low = s.trim().to_lowercase();
@@ -166,6 +187,17 @@ mod tests {
         assert_eq!((r.effect_key("robo"), r.effect_key("fina"), r.owner(0x7E).as_deref()), (0x7E, 0, Some("Robô")));
         assert_eq!((r.owner(0x7C).as_deref(), r.owner(0x2_0070).as_deref(), r.owner(0)), (Some("Buzina"), Some("Silenciar o microfone"), None));
         for e in ["json", "bak"] { let _ = std::fs::remove_file(path().with_extension(e)); }
+    }
+    #[test]
+    fn busca_e_favoritos() {
+        let pad = |id, name: &str, fav| Pad { id, name: name.into(), fav, ..Default::default() };
+        let b = Board { pads: vec![pad(1, "Buzina", false), pad(2, "Risada de Fundo", true), pad(3, "Canção ÁRABE", false), pad(4, "Fundo do mar", true)], ..Default::default() };
+        assert_eq!(b.shown(""), [2, 4, 1, 3]);
+        assert_eq!(b.shown("  FUNDO "), [2, 4]);
+        assert_eq!(b.shown("fun ris"), [2]);
+        assert_eq!((b.shown("cancao arabe"), b.shown("çã"), b.shown("xyz")), (vec![3], vec![3], vec![]));
+        assert_eq!((b.beside(0, true), b.beside(0, false), b.beside(1, true), b.beside(3, false), b.beside(2, true)), (Some(2), None, Some(3), Some(1), None));
+        assert!(!serde_json::from_str::<Pad>(r#"{"id":1}"#).unwrap().fav, "lista antiga");
     }
     /// A lista presa, sumida ou estragada nunca leva os sons junto.
     #[test]

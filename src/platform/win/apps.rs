@@ -5,6 +5,7 @@
 //! caso a voz dos outros voltaria para a call. A interface deve avisar quando [`is_browser`] for
 //! verdadeiro. A captura inclui a árvore de processos inteira do app; não dá para separar abas.
 use super::*;
+use super::devices::{enumerator, open_device};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -233,6 +234,54 @@ fn audio_sessions() -> Vec<(u32, u8)> {
     out
 }
 
+/// (pid) de quem está gravando agora de um microfone. Só vale sessão ativa: o Discord fora de uma call não conta.
+fn recorders(en: &IMMDeviceEnumerator, mic: &str) -> Vec<u32> {
+    let mut out = vec![];
+    unsafe {
+        let _ = (|| -> windows::core::Result<()> {
+            let list = open_device(en, mic)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?.GetSessionEnumerator()?;
+            for k in 0..list.GetCount()? {
+                let Ok(c) = list.GetSession(k).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
+                if c.GetState() != Ok(AudioSessionStateActive) { continue; }
+                if let Ok(pid) = c.GetProcessId() { if pid != 0 { out.push(pid); } }
+            }
+            Ok(())
+        })();
+    }
+    out
+}
+
+/// Quem ouve a voz tratada (`cable`) e que app de call ou navegador pega o microfone direto, sem passar pelo RUITANO.
+/// Quem faz os dois conta como tratado. Custa alguns milissegundos; não chamar a cada quadro.
+pub fn listeners(cable: &str, mics: &[Device]) -> Vec<Listener> {
+    let _com = ComGuard::new();
+    let Ok(en) = enumerator() else { return vec![] };
+    let mut found: Vec<(u32, bool)> = recorders(&en, cable).into_iter().map(|p| (p, true)).collect();
+    for m in mics { found.extend(recorders(&en, &m.id).into_iter().map(|p| (p, false))); }
+    if found.is_empty() { return vec![]; }
+    let procs = Procs::snapshot();
+    let mut v: Vec<Listener> = vec![];
+    for (pid, clean) in found {
+        let root = procs.root(pid);
+        let exe = procs.exe(root);
+        if !counts(exe, clean) { continue; }
+        let title = call_title(exe).unwrap_or_else(|| friendly_title(root, exe));
+        if !v.iter().any(|l| l.title == title) { v.push(Listener { title, clean }); } // os tratados vêm primeiro
+    }
+    v.sort_by_cached_key(|l| (!l.clean, l.title.to_lowercase()));
+    v
+}
+/// Gravar do microfone de verdade é normal para muita coisa; só avisa de quem costuma fazer call.
+fn counts(exe: &str, clean: bool) -> bool {
+    let relay = ["voicemeeter", "nvidia broadcast", "krisp"].iter().any(|p| stem(exe).starts_with(p));
+    !is_system(exe) && !is_self(exe) && !is_webview(exe) && (clean || (is_call_app(exe) && !relay) || is_browser(exe))
+}
+/// Nomes que o arquivo do programa traz errados ("WhatsApp.Root").
+fn call_title(exe: &str) -> Option<String> {
+    let s = stem(exe);
+    [("whatsapp", "WhatsApp"), ("ms-teams", "Microsoft Teams"), ("discord", "Discord")].iter().find(|(p, _)| s.starts_with(p)).map(|(_, t)| t.to_string())
+}
+
 /// Apps com sessão de áudio, um por executável, tocando primeiro. Pode ser chamada de qualquer
 /// thread; custa alguns milissegundos, então a interface deve chamar só com a lista aberta.
 pub fn list_apps() -> Vec<AppInfo> {
@@ -458,6 +507,40 @@ mod tests {
         p.root(1017); // ciclo não trava
         assert!(p.ancestors(1017).len() < 100);
         assert_eq!(p.ancestors(1007), [1005, 1003, 1001]);
+    }
+    #[test]
+    fn quem_conta_como_ouvinte() {
+        for e in ["Discord.exe", "chrome.exe", "obs64.exe", "GravadorDeSom.exe"] { assert!(counts(e, true), "{e}"); }
+        for e in ["Discord.exe", "WhatsApp.Root.exe", "msedge.exe"] { assert!(counts(e, false), "{e}"); }
+        // gravar direto do microfone é normal para estes; e o RUITANO nunca ouve a si mesmo
+        for e in ["obs64.exe", "NVIDIA Broadcast.exe", "voicemeeter8x64.exe", "Ruitano.exe", "svchost.exe"] { assert!(!counts(e, false), "{e}"); }
+        assert!(!counts("Ruitano.exe", true) && !counts("audiodg.exe", true));
+        assert_eq!(call_title("WhatsApp.Root.exe").as_deref(), Some("WhatsApp"));
+    }
+    /// Grava do microfone virtual (só escuta) e confere que a lista do Windows mostra este processo, e só enquanto grava.
+    #[test]
+    #[ignore = "usa o VB-CABLE de verdade"]
+    fn hw_quem_ouve() {
+        let _com = ComGuard::new();
+        let cable = cable_info();
+        assert!(cable.installed);
+        let mics = list_mics();
+        let t = Instant::now();
+        println!("ouvindo agora: {:?} em {:?}", listeners(&cable.mic_id, &mics), t.elapsed());
+        let en = enumerator().unwrap();
+        let me = || recorders(&en, &cable.mic_id).contains(&std::process::id());
+        assert!(!me());
+        unsafe {
+            let c: IAudioClient = open_device(&en, &cable.mic_id).unwrap().Activate(CLSCTX_ALL, None).unwrap();
+            let f = c.GetMixFormat().unwrap();
+            c.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, f, None).unwrap();
+            c.Start().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(me(), "gravando");
+            c.Stop().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!me(), "parou");
+        }
     }
     #[test]
     fn classificacao() {

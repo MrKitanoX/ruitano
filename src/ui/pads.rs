@@ -23,12 +23,16 @@ pub struct Pads {
     busy: Arc<AtomicU32>,
     dialog: Arc<AtomicU32>,
     problem: Option<String>,
+    /// busca pelo nome
+    find: String,
     capture: Option<(Slot, sys::Keys)>,
     refused: Option<(Slot, String)>,
 }
 impl Pads {
     /// Abre o editor de um som.
     pub fn open(&mut self, id: Option<u32>) { self.edit = id; }
+    #[cfg(test)]
+    pub fn query(&self) -> &str { &self.find }
     pub fn leave(&mut self) { (self.edit, self.sure, self.capture, self.refused, self.problem) = (None, false, None, None, None); }
     fn spawn(&self, ctx: &egui::Context, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
         let (inbox, busy, ctx) = (self.inbox.clone(), self.busy.clone(), ctx.clone());
@@ -137,7 +141,7 @@ impl App {
                         done(Done::Sound(id, name.trim().chars().take(40).collect(), platform::import(&p, id)));
                     });
                 }
-                Done::Sound(id, name, Some((file, secs, level))) => { self.m.board.pads.push(Pad { id, name: if name.is_empty() { format!("Som {id}") } else { name }, file, secs, level, ..Default::default() }); self.m.board_now(); }
+                Done::Sound(id, name, Some((file, secs, level))) => { self.pads.find.clear(); self.m.board.pads.push(Pad { id, name: if name.is_empty() { format!("Som {id}") } else { name }, file, secs, level, ..Default::default() }); self.m.board_now(); }
                 Done::Sound(_, name, None) => self.pads.problem = Some(format!("Não consegui abrir “{name}”. O arquivo pode estar protegido, danificado ou sem som.")),
                 Done::Peaks(id, r) => if let (Some((bars, secs)), Some(k)) = (r, self.pads.peaks.as_mut().filter(|k| k.0 == id)) {
                     k.1 = bars;
@@ -229,9 +233,12 @@ impl App {
             put(ui.painter(), pos2(q.left() + 24.0, y), a);
             put(ui.painter(), pos2(q.left() + 24.0, y + ah + 2.0), c);
         }
+        // com poucos sons a busca so ocuparia lugar
+        let find = if self.m.board.pads.len() >= FIND_FROM { self.find_ui(ui, p); self.pads.find.clone() } else { String::new() };
         if !self.m.board.pads.is_empty() { self.player(ui, p); }
         let w = (ui.available_width() - PAD * 2.0 - GAP * 2.0) / 3.0;
-        let ids: Vec<u32> = self.m.board.pads.iter().map(|p| p.id).collect();
+        let ids = self.m.board.shown(&find);
+        if ids.is_empty() && !find.is_empty() { text(ui, &format!("Nenhum som com “{}”.", find.trim()), theme::body(13.0), p.text2, 2); }
         for row in ids.chunks(3) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), w + 44.0), Sense::hover());
             if !ui.is_rect_visible(r.expand(200.0)) { continue; }
@@ -247,6 +254,27 @@ impl App {
         changed |= slider(ui, p, "volume-fone", &mut self.m.cfg.pads_monitor, Scale::Linear(1.0), true);
         ui.add_space(12.0);
         if changed { self.m.changed(); }
+    }
+
+    /// Campo de busca. Enter toca o primeiro da lista; Esc e o X limpam.
+    fn find_ui(&mut self, ui: &mut Ui, p: &Pal) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+        let f = Rect::from_min_size(pos2(r.left() + PAD, r.top()), vec2(r.width() - PAD * 2.0, 36.0));
+        ui.painter().rect_filled(f, 8.0, p.field);
+        let c = pos2(f.left() + 18.0, f.center().y - 1.5);
+        ui.painter().circle_stroke(c, 5.0, Stroke::new(1.6, p.text2));
+        ui.painter().line_segment([c + vec2(3.7, 3.7), c + vec2(7.8, 7.8)], Stroke::new(1.8, p.text2));
+        let q = Rect::from_min_max(f.min + vec2(34.0, 8.0), f.max - vec2(38.0, 8.0));
+        let id = Id::unique("busca-som");
+        let esc = ui.memory(|m| m.has_focus(id)) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let e = ui.new_child(egui::UiBuilder::new().max_rect(q)).add(egui::TextEdit::singleline(&mut self.pads.find).id(id).font(theme::body(14.0)).text_color(p.text).char_limit(40).frame(egui::Frame::NONE).desired_width(q.width()));
+        if self.pads.find.is_empty() { ui.painter().text(pos2(q.left(), f.center().y), Align2::LEFT_CENTER, "Buscar som", theme::body(14.0), p.text2); }
+        ui.painter().rect_stroke(f, 8.0, Stroke::new(if e.has_focus() { 2.0 } else { 1.0 }, if e.has_focus() { p.focus } else { p.field_line }), StrokeKind::Inside);
+        if e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.pads.find.trim().is_empty() {
+            if let Some(id) = self.m.board.shown(&self.pads.find).first() { self.m.send(Ask::Play, *id); }
+        }
+        if esc { self.pads.find.clear(); }
+        if !self.pads.find.is_empty() && cross(ui, p, Id::unique("limpar-busca"), Rect::from_center_size(pos2(f.right() - 19.0, f.center().y), vec2(28.0, 28.0))) { self.pads.find.clear(); }
     }
 
     /// O efeito da voz tambem nos sons e no aplicativo.
@@ -407,6 +435,18 @@ impl App {
         focus_ring(ui, &eo, e, 14.0, p.focus);
         if eo.clicked() { self.pads.leave(); self.pads.edit = Some(id); }
 
+        let f = Rect::from_min_size(q.min + vec2(5.0, 5.0), vec2(28.0, 28.0));
+        let fo = ui.interact(f, Id::unique(("favorito", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        if pad.fav || fo.has_focus() || ui.rect_contains_pointer(q) {
+            ui.painter().circle_filled(f.center(), 13.0, Color32::from_black_alpha(if fo.hovered() { 235 } else { 165 }));
+            star(ui, f.center(), 8.0, pad.fav);
+            focus_ring(ui, &fo, f, 14.0, p.focus);
+        }
+        if fo.clicked() {
+            if let Some(x) = self.m.board.pads.iter_mut().find(|x| x.id == id) { x.fav = !x.fav; }
+            self.m.board_dirty = Some(Instant::now());
+        }
+
         let n = galley(ui, &pad.name, theme::strong(13.0), p.text, q.width(), 1);
         put(ui.painter(), pos2(q.left(), q.bottom() + 4.0), n);
         let d = if pad.key != 0 { sys::key_name(pad.key) } else { let (s, e) = pad.clip(); clock(e - s) };
@@ -453,6 +493,7 @@ impl App {
         self.copy_row(ui, p, "Comando para o Stream Deck", &format!("--tocar {id}"));
         ui.add_space(4.0);
         line(ui, p);
+        switch_row(ui, p, "favorito", "Favorito", "Fica no começo da lista.", &mut pad.fav);
         switch_row(ui, p, "repetir", "Repetir sem parar", "", &mut pad.repeat);
         switch_row(ui, p, "recomecar", "Apertar de novo recomeça", if pad.restart { "" } else { "Agora, apertar de novo para o som." }, &mut pad.restart);
         line(ui, p);
@@ -463,10 +504,9 @@ impl App {
         let w = (r.width() - PAD * 2.0 - 16.0) / 3.0;
         let cell = |k: usize| Rect::from_min_size(pos2(r.left() + PAD + k as f32 * (w + 8.0), r.top()), vec2(w, 34.0));
         if button(ui, Id::unique("ouvir"), cell(0), if on { "Parar" } else { "Ouvir só eu" }, p.on, p.on_knob, p.on, p.focus) { self.m.send(if on { Ask::StopOne } else { Ask::Preview }, id); }
-        let mut go = 0i32;
-        let last = self.m.board.pads.len() - 1;
-        for (k, name, step, can) in [(1, "Mover antes", -1, i > 0), (2, "Mover depois", 1, i < last)] {
-            if !can { button_off(ui, cell(k), name, p.field, p.off_knob, p.line) } else if button(ui, Id::unique(name), cell(k), name, p.field, p.text, p.field_line, p.focus) { go = step; }
+        let mut go = None;
+        for (k, name, to) in [(1, "Mover antes", self.m.board.beside(i, false)), (2, "Mover depois", self.m.board.beside(i, true))] {
+            if to.is_none() { button_off(ui, cell(k), name, p.field, p.off_knob, p.line) } else if button(ui, Id::unique(name), cell(k), name, p.field, p.text, p.field_line, p.focus) { go = to; }
         }
         ui.add_space(8.0);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
@@ -490,8 +530,18 @@ impl App {
             self.m.board.pads[i] = pad;
             self.m.board_dirty = Some(Instant::now());
         }
-        if go != 0 { self.m.board.pads.swap(i, (i as i32 + go) as usize); self.m.board_now(); }
+        if let Some(k) = go { self.m.board.pads.swap(i, k); self.m.board_now(); }
     }
+}
+/// Quantos sons fazem a busca aparecer: mais de uma fileira.
+const FIND_FROM: usize = 4;
+/// Estrela cheia (favorito) ou so o contorno. A cheia e feita de partes convexas que se cobrem.
+fn star(ui: &Ui, c: egui::Pos2, r: f32, full: bool) {
+    let at = |k: usize| { let (s, co) = (k as f32 * std::f32::consts::PI / 5.0).sin_cos(); c + vec2(s, -co) * if k % 2 == 0 { r } else { r * 0.45 } };
+    if !full { ui.painter().add(Shape::closed_line((0..10).map(at).collect(), Stroke::new(1.4, Color32::WHITE))); return; }
+    let y = Color32::from_rgb(0xFF, 0xD1, 0x1A);
+    for k in [0, 2, 4, 6, 8] { ui.painter().add(Shape::convex_polygon(vec![at(k), at(k + 1), c, at(k + 9)], y, Stroke::NONE)); }
+    ui.painter().add(Shape::convex_polygon([1, 3, 5, 7, 9].map(at).to_vec(), y, Stroke::NONE));
 }
 fn cross(ui: &mut Ui, p: &Pal, id: Id, r: Rect) -> bool {
     let o = ui.interact(r, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
