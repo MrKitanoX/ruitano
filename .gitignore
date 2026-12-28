@@ -9,3 +9,4 @@ target
 # notas internas de trabalho
 /CLAUDE.md
 /.claude
+*.chave

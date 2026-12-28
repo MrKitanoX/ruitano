@@ -13,6 +13,7 @@ mod tone;
 mod theme;
 mod update;
 mod view;
+mod inicio;
 mod voice;
 mod vozes;
 mod widgets;
@@ -43,6 +44,7 @@ struct App {
     voice: voice::VoiceTest,
     tune: ajuste::Tune,
     voices: vozes::Voices,
+    start: inicio::Start,
     tab: tabs::Tab,
     pads: pads::Pads,
     /// altura da aba Voz: vale para todas, e a janela nao pula ao trocar
@@ -79,7 +81,7 @@ impl App {
         let real = fake.is_none();
         let mut pads = pads::Pads::default();
         if fake.is_some() { pads.open(std::env::var("NITIDO_EDIT").ok().and_then(|n| n.parse().ok())); }
-        let mut a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, note: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice, tune: Default::default(), voices: Default::default() };
+        let mut a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, note: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice, tune: Default::default(), voices: Default::default(), start: Default::default() };
         a.keep_old_voice();
         if real && a.m.cfg.check_updates { a.update.check(ctx, true); }
         a

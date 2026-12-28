@@ -136,7 +136,10 @@ impl Config {
     /// Ha escolhas gravadas, mas nem elas nem a copia puderam ser lidas: o que `load` devolve e so o padrao.
     pub fn lost() -> bool { let p = Self::path(); !matches!(peek(&p), Read::New | Read::Whole(_)) && !matches!(peek(&copy_of(&p)), Read::Whole(_)) }
     pub(crate) fn from_map(m: Map<String, Value>) -> Self {
+        // quem ja usava antes dos primeiros passos existirem nao precisa deles
+        let old = !m.is_empty() && !m.contains_key("setup_done");
         let mut c: Self = lenient(m);
+        c.setup_done |= old;
         c.tidy();
         c
     }
@@ -223,8 +226,8 @@ mod tests {
     #[test]
     fn campo_ruim_nao_leva_os_outros() {
         let c = parse(r#"{"enabled":false,"intensity":"alta","mic_id":7,"app_volume":1e9,"app_exe":"Spotify.exe","echo_cancel":true,"novo":[1]}"#);
-        assert_eq!(c, Config { enabled: false, app_exe: Some("Spotify.exe".into()), echo_cancel: true, app_volume: 2., ..Default::default() });
-        assert_eq!(parse(r#"{"intensity":null,"app_volume":-3,"mic_id":""}"#), Config { app_volume: 0., ..Default::default() });
+        assert_eq!(c, Config { enabled: false, app_exe: Some("Spotify.exe".into()), echo_cancel: true, app_volume: 2., setup_done: true, ..Default::default() });
+        assert_eq!(parse(r#"{"intensity":null,"app_volume":-3,"mic_id":""}"#), Config { app_volume: 0., setup_done: true, ..Default::default() });
     }
     #[test]
     fn perfil_troca_a_voz_e_nao_os_aparelhos() {

@@ -57,6 +57,7 @@ impl App {
 
         self.backup_ui(ui, p);
         line(ui, p);
+        if self.m.cfg.setup_done && row_button(ui, p, "primeiros-passos", "Primeiros passos", "O que conferir e como escolher o microfone no Discord.", "Ver") { self.m.cfg.setup_done = false; changed = true; self.go(Tab::Voice); }
         if row_button(ui, p, "sobre", "Sobre o RUITANO", "Quem fez, privacidade e licenças.", "Abrir") { self.go(Tab::About); }
         ui.add_space(6.0);
         if changed { self.m.changed(); }

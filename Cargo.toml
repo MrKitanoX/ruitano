@@ -5,6 +5,9 @@ edition = "2021"
 [lib]
 name = "nitido"
 path = "src/lib.rs"
+[[example]]
+name = "assinar"
+path = "tools/assinar.rs"
 [[bin]]
 name = "Ruitano"
 path = "src/main.rs"

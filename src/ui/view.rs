@@ -130,6 +130,7 @@ impl App {
         self.update_ui(ui, p, false);
         self.notices(ui, p, &lists);
         changed |= self.effect_row(ui, p);
+        self.start_ui(ui, p, &lists);
         if self.m.save_failed() {
             ui.add_space(12.0);
             hint(ui, p, "Não consegui salvar suas escolhas. Trocas de microfone ou de aplicativo só valem depois de salvar. Vou tentar de novo.");
@@ -296,7 +297,7 @@ impl App {
             if let Some((name, out)) = lists.cable.as_ref().and_then(|c| c.off.as_ref()).filter(|_| nocable) {
                 let tab = if *out { "Reprodução" } else { "Gravação" };
                 v.push(Notice { title: "O microfone virtual está desativado", body: format!("Sua voz não chega à call. No painel de som, aba {tab}, clique com o botão direito na lista e marque “Mostrar Dispositivos Desabilitados”. Depois, clique com o botão direito em “{name}” e escolha “Habilitar”."), button: "Abrir painel de som", act: if *out { Act::Comm } else { Act::Recording } });
-            } else if nocable { v.push(Notice { title: "Falta instalar o VB-CABLE", body: "É o microfone virtual que leva sua voz para a call, feito pela VB-Audio. Baixe no site, extraia a pasta, abra o VBCABLE_Setup_x64 como administrador e reinicie o PC. O RUITANO o encontra sozinho.".into(), button: "Abrir site do VB-CABLE", act: Act::Cable }); }
+            } else if nocable { v.push(Notice { title: "Falta instalar o VB-CABLE", body: "É o microfone virtual que leva sua voz para a call, feito pela VB-Audio. Baixe no site, extraia a pasta, abra o VBCABLE_Setup_x64 como administrador e reinicie o PC. Depois de reiniciar, o RUITANO abre aqui para terminar.".into(), button: "Abrir site do VB-CABLE", act: Act::Cable }); }
             if lists.cable.as_ref().is_some_and(|c| c.installed && c.only_comm) {
                 v.push(Notice { title: "Falta trocar a saída de comunicações", body: "O som das calls ainda está indo para o microfone virtual. No painel de som, clique com o botão direito no seu fone e escolha “Definir como Dispositivo de Comunicação Padrão”.".into(), button: "Abrir painel de som", act: Act::Comm });
             } else if lists.cable.as_ref().is_some_and(|c| c.installed && c.is_default_output) {
@@ -336,7 +337,7 @@ impl App {
                     Act::Sound => sys::open_settings("ms-settings:sound"),
                     Act::Comm => sys::open_settings(sys::SOUND_PANEL),
                     Act::Recording => sys::open_settings(sys::RECORDING_PANEL),
-                    Act::Cable => sys::open_settings(super::CABLE_SITE),
+                    Act::Cable => { sys::open_settings(super::CABLE_SITE); if !self.m.fake { crate::platform::open_after_restart(); } }
                 }
             }
         }

@@ -12,6 +12,7 @@ pub const UNINSTALLER: &str = "Desinstalar.exe";
 const LINK: &str = "RUITANO.lnk";
 const KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ruitano";
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_ONCE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
 const RUN_APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
 /// Onde mexer. `real()` é o PC; a simulação aponta tudo para uma pasta temporária.
@@ -303,6 +304,7 @@ pub fn uninstall(ctx: &Ctx, settings: bool, progress: Progress) -> Result<Remove
 
     progress(0.9, "Limpando o registro");
     ctx.user.delete_value(RUN, "Ruitano");
+    ctx.user.delete_value(RUN_ONCE, "Ruitano");
     ctx.user.delete_value(RUN_APPROVED, "Ruitano");
     if let Err(e) = ctx.machine.delete_key(KEY) { out.left.push(e.0); }
     progress(1.0, "Pronto");

@@ -199,6 +199,13 @@ fn write_run() {
     unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, &run_value(), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2); }
 }
 
+/// Abre a janela uma vez, na próxima entrada no Windows, para terminar a preparação. O Windows apaga o pedido sozinho.
+pub fn open_after_restart() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+    unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"), &run_value(), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2); }
+}
+
 fn read_run() -> Option<String> {
     let mut buf = [0u16; 1200];
     let mut n = size_of_val(&buf) as u32;

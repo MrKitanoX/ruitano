@@ -34,6 +34,7 @@ pub fn record(_: Option<&str>, _: u32, _: &std::sync::atomic::AtomicBool, _: &dy
 pub fn windows_open() -> Vec<(String, String)> { vec![("jogo.exe".into(), "Jogo de exemplo".into())] }
 pub fn photo(_: &std::path::Path) -> Option<Vec<u8>> { None }
 pub fn set_autostart(_on: bool) {}
+pub fn open_after_restart() {}
 pub fn open_url(_url: &str) {}
 /// Inicia o motor se nao estiver rodando.
 pub fn ensure_engine() {}
