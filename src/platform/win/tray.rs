@@ -381,16 +381,17 @@ impl Tray {
         let old = self.auto.take();
         let before = old.map_or_else(|| Config::load().settings(), |a| a.before);
         *self.auto.borrow_mut() = Some(Auto { pid, id: p.id, before });
-        self.wear(&p.set, &p.name);
+        self.wear(&p.set, &p.name, false);
     }
     fn leave_app(&self, a: Auto) {
         let now = Config::load().settings();
         // Mexeu nos ajustes durante o jogo: fica como a pessoa deixou.
-        if self.board.borrow().profile(a.id).is_some_and(|p| p.set.same(&now)) && !a.before.same(&now) { self.wear(&a.before, "de antes"); }
+        if self.board.borrow().profile(a.id).is_some_and(|p| p.set.same(&now)) && !a.before.same(&now) { self.wear(&a.before, "de antes", true); }
     }
-    fn wear(&self, set: &crate::config::Settings, name: &str) {
+    /// `back`: volta exatamente ao que era, com a voz montada junto.
+    fn wear(&self, set: &crate::config::Settings, name: &str, back: bool) {
         let was = self.s.push_talk.load(Relaxed) != 0;
-        self.save(|c| { c.wear(set); self.s.apply(c); });
+        self.save(|c| { c.wear(set); if back { c.my_voice = set.my_voice; } self.s.apply(c); });
         // O perfil abriu ou fechou o microfone: o mesmo bipe da tecla de mudo avisa.
         if set.push_talk != was && self.s.muted.load(Relaxed) == 0 { self.sound(Sound::Beep(was)); }
         self.tell(&format!("Perfil {name}"), Mood::Info);
@@ -595,7 +596,7 @@ impl Tray {
             }
             Ask::Profile => {
                 let p = self.board.borrow().profile(n).cloned();
-                if let Some(p) = p { self.wear(&p.set, &p.name); }
+                if let Some(p) = p { self.wear(&p.set, &p.name, false); }
             }
             // tem dois números: atendido na mensagem
             Ask::Seek => {}
