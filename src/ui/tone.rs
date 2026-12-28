@@ -22,6 +22,7 @@ impl App {
                 let t = &PRESETS[i];
                 let q = Rect::from_min_size(pos2(r.left() + PAD + col as f32 * (w + GAP), r.top()), vec2(w, 70.0));
                 let o = ui.interact(q, Id::unique(("timbre", t.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                say(&o, egui::Role::RadioButton, t.name, Some(i == cur));
                 let (bg, fg, ink) = if i == cur { (p.on, p.on_knob, p.on_knob) } else { (if o.hovered() { p.hover } else { p.field }, p.text, p.text2) };
                 ui.painter().rect(q, 10.0, bg, Stroke::new(1.0, if i == cur { p.on } else { p.line }), StrokeKind::Inside);
                 // o que ele faz, dos graves (esquerda) aos agudos

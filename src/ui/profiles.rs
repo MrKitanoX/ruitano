@@ -48,10 +48,33 @@ impl App {
             self.m.board.profiles.push(Profile { id, name, set: now.clone(), ..Default::default() });
             self.m.board_now();
         }
-        ui.add_space(14.0);
+        ui.add_space(8.0);
+        if self.m.board.profiles.iter().any(|p| !p.app.is_empty()) {
+            if switch_row(ui, p, "perfil-sozinho", "Trocar sozinho", "O perfil entra quando o programa dele abre na frente e sai quando ele fecha.", &mut self.m.cfg.auto_profile) { self.m.changed(); }
+        }
+        ui.add_space(6.0);
         if self.m.board.disk == crate::sons::Disk::Unread { hint(ui, p, "Outro programa está segurando a sua lista de perfis. Eles continuam guardados e voltam sozinhos."); ui.add_space(10.0); }
         let ids: Vec<u32> = self.m.board.profiles.iter().map(|p| p.id).collect();
         for id in ids { line(ui, p); ui.add_space(14.0); self.profile_card(ui, p, id, &now); ui.add_space(14.0); }
+    }
+    /// O jogo ou programa que liga este perfil sozinho.
+    fn profile_app(&mut self, ui: &mut Ui, p: &Pal, i: usize, id: u32) {
+        let l = self.m.live.lists.lock().unwrap().clone();
+        let app = self.m.board.profiles[i].app.clone();
+        let mut open = l.open.clone();
+        if !app.is_empty() && !open.iter().any(|a| a.0.eq_ignore_ascii_case(&app)) { open.insert(0, (app.clone(), app.trim_end_matches(".exe").into())); }
+        let name = open.iter().find(|a| a.0.eq_ignore_ascii_case(&app)).filter(|_| !app.is_empty()).map(|a| a.1.clone());
+        let mut items = vec![Item { label: "Nenhum".into(), note: "Só troca quando você mandar".into(), selected: app.is_empty() }];
+        items.extend(open.iter().map(|a| Item { label: a.1.clone(), note: a.0.clone(), selected: a.0.eq_ignore_ascii_case(&app) }));
+        let now = name.map_or("Ligar sozinho com um jogo ou programa".to_string(), |n| format!("Liga sozinho com {n}"));
+        let (r, pick) = select(ui, p, &format!("programa-do-perfil-{id}"), &now, &items, "");
+        if r.clicked() { let _ = self.m.cmd.send(super::state::Cmd::Refresh); }
+        let Some(k) = pick else { return };
+        let exe = if k == 0 { String::new() } else { open[k - 1].0.clone() };
+        // um programa liga um perfil so
+        if !exe.is_empty() { for o in &mut self.m.board.profiles { if o.app.eq_ignore_ascii_case(&exe) { o.app.clear(); } } }
+        self.m.board.profiles[i].app = exe;
+        self.m.board_now();
     }
     fn profile_card(&mut self, ui: &mut Ui, p: &Pal, id: u32, now: &Settings) {
         let Some(i) = self.m.board.profiles.iter().position(|x| x.id == id) else { return };
@@ -76,7 +99,8 @@ impl App {
         ui.add_space(8.0);
         text(ui, &summary(&self.m.board.profiles[i].set), theme::body(12.5), p.text2, 2);
         self.key_row(ui, p, Slot::Profile(id), "Tecla");
-        ui.add_space(2.0);
+        self.profile_app(ui, p, i, id);
+        ui.add_space(10.0);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
         let b = Rect::from_min_size(pos2(r.left() + PAD, r.top()), vec2(222.0, 32.0));
         let x = Rect::from_min_max(pos2(b.right() + 8.0, r.top()), pos2(r.right() - PAD, r.bottom()));

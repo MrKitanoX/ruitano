@@ -14,6 +14,7 @@ mod theme;
 mod update;
 mod view;
 mod voice;
+mod vozes;
 mod widgets;
 use egui::{self, vec2};
 use state::Model;
@@ -41,6 +42,7 @@ struct App {
     meter: Option<view::Meter>,
     voice: voice::VoiceTest,
     tune: ajuste::Tune,
+    voices: vozes::Voices,
     tab: tabs::Tab,
     pads: pads::Pads,
     /// altura da aba Voz: vale para todas, e a janela nao pula ao trocar
@@ -77,7 +79,8 @@ impl App {
         let real = fake.is_none();
         let mut pads = pads::Pads::default();
         if fake.is_some() { pads.open(std::env::var("NITIDO_EDIT").ok().and_then(|n| n.parse().ok())); }
-        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, note: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice, tune: Default::default() };
+        let mut a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, note: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice, tune: Default::default(), voices: Default::default() };
+        a.keep_old_voice();
         if real && a.m.cfg.check_updates { a.update.check(ctx, true); }
         a
     }
@@ -159,6 +162,25 @@ mod tests {
             let h = app.m.hero(p);
             app.contents(ui, p, &h);
         });
+    }
+    /// Clica no botao com este nome, onde quer que ele esteja: o mesmo nome que o leitor de tela fala.
+    fn press(ctx: &egui::Context, app: &mut App, name: &str) {
+        ctx.enable_accesskit();
+        let mut at = None;
+        for _ in 0..2 {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 4000.0))), focused: true, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| { let p = theme::pal(ui.ctx()); let h = app.m.hero(p); app.contents(ui, p, &h); });
+            at = out.platform_output.accesskit_update.and_then(|u| u.nodes.iter().find(|n| n.1.label() == Some(name)).and_then(|n| n.1.bounds()));
+        }
+        ctx.disable_accesskit();
+        let b = at.unwrap_or_else(|| panic!("nao ha botao {name:?}"));
+        let c = pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+        let e = |pressed| Event::PointerButton { pos: c, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for ev in [vec![Event::PointerMoved(c)], vec![e(true)], vec![e(false)], vec![]] {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 4000.0))), events: ev, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| { let p = theme::pal(ui.ctx()); let h = app.m.hero(p); app.contents(ui, p, &h); });
+        }
+        frame(ctx, app, vec![]);
     }
     fn click(ctx: &egui::Context, app: &mut App, x: f32, y: f32) {
         let b = |pressed| Event::PointerButton { pos: pos2(x, y), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -248,17 +270,30 @@ mod tests {
         // abas: efeito, editor de som, atalhos e sobre
         app.go(tabs::Tab::Effects);
         frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, 200.0, 176.0);
+        press(&ctx, &mut app, "Feminina");
         assert_eq!(sh.effect.load(Relaxed), 12, "feminina");
-        click(&ctx, &mut app, 320.0, 386.0);
+        press(&ctx, &mut app, "Robô");
         assert_eq!(sh.effect.load(Relaxed), 5, "robo");
-        click(&ctx, &mut app, 80.0, 176.0);
+        press(&ctx, &mut app, "Normal");
         assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (0, "robo"), "normal guarda a escolha");
-        // a voz montada pela pessoa
-        click(&ctx, &mut app, 100.0, 601.0);
-        assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str()), (18, "minha"));
-        click(&ctx, &mut app, 370.0, 672.0);
-        assert_eq!(sh.mine(), [12.0, 0.0, 0.0, 0.0, 0.0], "tom no maximo");
+        // vozes da pessoa: cria, muda, troca, copia o codigo de um amigo e exclui
+        press(&ctx, &mut app, "Nova voz");
+        assert_eq!((sh.effect.load(Relaxed), app.m.cfg.effect.as_str(), app.m.board.voices.len()), (18, "minha", 1));
+        app.m.cfg.my_voice[0] = 12.0;
+        app.m.board.voices[0].set[0] = 12.0;
+        app.m.changed();
+        press(&ctx, &mut app, "Nova voz");
+        assert_eq!((app.m.board.voices.len(), sh.mine()[0], app.m.board.voices[1].name.as_str()), (2, 0.0, "Voz nova 2"));
+        press(&ctx, &mut app, "Voz nova");
+        assert_eq!(sh.mine(), [12.0, 0.0, 0.0, 0.0, 0.0], "a primeira continua como estava");
+        app.voices.set_code(&crate::sons::voice_code(&[-3.0, 2.0, 0.5, 0.0, 0.0]).to_lowercase());
+        press(&ctx, &mut app, "Trazer");
+        assert_eq!((sh.mine(), app.m.board.voices.len()), ([-3.0, 2.0, 0.5, 0.0, 0.0], 3));
+        press(&ctx, &mut app, "Excluir voz");
+        press(&ctx, &mut app, "Excluir mesmo");
+        assert_eq!((sh.effect.load(Relaxed), app.m.board.voices.len()), (0, 2));
+        press(&ctx, &mut app, "Voz nova");
+        assert_eq!((sh.effect.load(Relaxed), sh.mine()[0]), (18, 12.0));
         // apertar para falar
         app.go(tabs::Tab::Keys);
         frame(&ctx, &mut app, vec![]);
@@ -291,12 +326,11 @@ mod tests {
         app.m.board.pads = ["Buzina", "Risada", "Aplausos", "Tambores"].iter().enumerate().map(|(i, n)| crate::sons::Pad { id: i as u32 + 1, name: n.to_string(), secs: 2.0, ..Default::default() }).collect();
         app.go(tabs::Tab::Cast);
         frame(&ctx, &mut app, vec![]);
-        let top = 78.0 + 65.0 + 57.0 + 1.0 + 58.0;
-        let (grid, col) = (top + 46.0 + 66.0, 24.0 + 114.0 + 6.0);
-        click(&ctx, &mut app, col + 19.0, grid + 19.0);
+        let top = 78.0 + 65.0 + 57.0 + 1.0 + 117.0 + 58.0;
+        press(&ctx, &mut app, "Favorito Risada");
         assert!(app.m.board.pads[1].fav, "estrela do segundo");
         assert_eq!(app.m.board.shown("")[0], 2);
-        click(&ctx, &mut app, 24.0 + 19.0, grid + 19.0);
+        press(&ctx, &mut app, "Favorito Risada");
         assert!(!app.m.board.pads[1].fav, "agora ele e o primeiro");
         click(&ctx, &mut app, 200.0, top + 18.0);
         frame(&ctx, &mut app, vec![Event::Text("tamb".into())]);
@@ -338,7 +372,7 @@ mod tests {
         assert_eq!(sh.cast_fx.load(Relaxed), 1, "o efeito vale para o que transmite");
         drag(&mut app, 200.0, 200.0, 78.0 + 65.0 + 28.0);
         assert_eq!(sh.cast_fx.load(Relaxed), 0);
-        drag(&mut app, 100.0, 60.0, 78.0 + 58.0 + 65.0 + 41.0 + 57.0);
+        drag(&mut app, 100.0, 60.0, 78.0 + 58.0 + 65.0 + 41.0 + 57.0 + 117.0);
         assert!(sh.playing_at[2].load(Relaxed) < 15, "pulou para {}", sh.playing_at[2].load(Relaxed));
         sh.playing[2].store(0, Relaxed);
         app.go(tabs::Tab::Voice);

@@ -78,6 +78,30 @@ pub const MAX_PROFILES: usize = 8;
 #[serde(default)]
 pub struct Voice { pub id: u32, pub name: String, pub key: u32, pub set: [f32; 5], #[serde(flatten)] pub more: Map<String, Value> }
 pub const MAX_VOICES: usize = 12;
+/// Passos de cada controle da voz montada: de meio em meio nos dois primeiros, de 1% nos outros.
+const STEPS: [(f32, u64); 5] = [(0.5, 49), (0.5, 41), (0.01, 101), (0.01, 101), (0.01, 101)];
+/// Sem letras que se confundem ao ditar (I, L, O e U).
+const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+fn check(n: u64) -> u64 { (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) & 0x1FF }
+/// A voz em um codigo curto, para mandar por mensagem: "VOZ-7K2M-Q0AB".
+pub fn voice_code(set: &[f32; 5]) -> String {
+    let n = set.iter().zip(STEPS).zip(crate::config::MY_RANGE).fold(0u64, |n, ((v, (step, count)), (lo, _))| n * count + (((v - lo) / step).round().max(0.) as u64).min(count - 1));
+    let all = n << 9 | check(n);
+    let s: String = (0..8).rev().map(|k| LETTERS[(all >> (5 * k) & 31) as usize] as char).collect();
+    format!("VOZ-{}-{}", &s[..4], &s[4..])
+}
+/// O contrario. Aceita minusculas, espacos e sem tracos; um erro de digitacao nao vira outra voz.
+pub fn voice_from_code(s: &str) -> Option<[f32; 5]> {
+    let s: String = s.to_uppercase().chars().filter(char::is_ascii_alphanumeric).collect();
+    let s = if s.len() == 11 { s.strip_prefix("VOZ")? } else { &s };
+    if s.len() != 8 { return None }
+    let all = s.bytes().try_fold(0u64, |n, c| { let c = match c { b'O' => b'0', b'I' | b'L' => b'1', c => c }; Some(n << 5 | LETTERS.iter().position(|l| *l == c)? as u64) })?;
+    let mut n = all >> 9;
+    if check(n) != all & 0x1FF { return None }
+    let mut set = [0.; 5];
+    for i in (0..5).rev() { let (step, count) = STEPS[i]; set[i] = crate::config::MY_RANGE[i].0 + (n % count) as f32 * step; n /= count; }
+    (n == 0).then_some(set)
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Board { /** tecla de falar (um codigo do Windows, sem Ctrl nem Alt); 0 = nenhuma */ pub talk: u32, pub profiles: Vec<Profile>, /** o numero de um perfil excluido nao volta: um botao do Stream Deck ainda pode aponta-lo */ pub next_profile: u32, pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32>, pub voices: Vec<Voice>, pub next_voice: u32, /** categoria -> tecla que sorteia um som dela */ pub group_keys: std::collections::BTreeMap<String, u32>, #[serde(flatten)] pub more: Map<String, Value>, #[serde(skip)] pub disk: Disk }
@@ -251,6 +275,19 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codigo_da_voz() {
+        for set in [[0.; 5], [12., 10., 1., 1., 1.], [-12., -10., 0., 0., 0.], [3.5, -2., 0.07, 0.25, 0.99]] {
+            let c = voice_code(&set);
+            let back = voice_from_code(&c).unwrap();
+            assert!(set.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-4), "{c}: {back:?}");
+            assert_eq!(voice_from_code(&c.to_lowercase().replace('-', " ")), Some(back));
+            // cada letra trocada e percebida (ou da no mesmo, quando so muda para a gemea dela)
+            let ruim = (4..c.len()).filter(|i| *i != 8).filter(|i| { let mut b = c.clone().into_bytes(); b[*i] = if b[*i] == b'7' { b'8' } else { b'7' }; voice_from_code(&String::from_utf8(b).unwrap()).is_some() }).count();
+            assert_eq!(ruim, 0, "{c}");
+        }
+        for s in ["", "VOZ", "VOZ-0000", "nada a ver com isso", "ÇÇÇÇÇÇÇÇ"] { assert_eq!(voice_from_code(s), None); }
+    }
     #[test]
     fn trecho_e_posicao() {
         let p = Pad { secs: 10., start: 2., end: 5., repeat: true, ..Default::default() };

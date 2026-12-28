@@ -294,7 +294,7 @@ impl Effects {
             }
             21 => {
                 let y = self.q[0].run(x);
-                let y = (self.q[1].run(y) * (2.5 + 3. * a)).tanh() * (0.5 - 0.12 * a);
+                let y = (self.q[1].run(y) * (2.5 + 3. * a)).tanh() * (0.42 - 0.13 * a);
                 self.line.push(y);
                 // A cada 20 ms o sinal pode sumir: repete o pedaco anterior, cada vez mais fraco, como um celular faz.
                 let was = self.ph[0];
@@ -412,6 +412,31 @@ mod tests {
                 println!("{hz} Hz, {}: tom {t:.0} Hz (pedido {quer:.0}), ressonancia x{f:.2} (pedido x{size:.2})", EFFECTS[kind as usize].1);
                 assert!((t / quer - 1.).abs() < 0.08 && (f - size).abs() < 0.07);
             }
+        }
+    }
+    /// Afinado: cada momento da fala cai em uma nota da escala, e nao entre duas.
+    #[test]
+    fn afinado_cai_na_nota() {
+        for hz in [119.5, 170., 225.] {
+            let x = vogal(HOP * 300, hz);
+            let mut e = Effects::new();
+            let y = go(&x, |_, f| e.process(f, 19, 1.));
+            // distancia da nota mais perto, em semitons, no meio dos casos. A repeticao procurada fica a ate 4 semitons do tom.
+            let longe = |y: &[f32]| {
+                let mut v: Vec<f32> = (0..60).map(|k| {
+                    let x = &y[48_000 + k * 1_400..];
+                    let c = |l: usize| { let (a, b) = (&x[..2400], &x[l..l + 2400]); a.iter().zip(b).map(|(p, q)| p * q).sum::<f32>() / b.iter().map(|q| q * q).sum::<f32>().sqrt() };
+                    let t = 48_000. / hz;
+                    let l = ((t * 0.8) as usize..(t * 1.26) as usize).max_by(|a, b| c(*a).total_cmp(&c(*b))).unwrap() as f32;
+                    let s = 69. + 12. * (48_000. / l / 440.).log2();
+                    [0., 2., 4., 5., 7., 9., 11., 12.].iter().map(|n| (s.rem_euclid(12.) - n).abs()).fold(9., f32::min)
+                }).collect();
+                v.sort_by(f32::total_cmp);
+                (v[30], v[48])
+            };
+            let (a, b) = (longe(&x), longe(&y));
+            println!("{hz} Hz: longe da nota antes {:.2} (80%: {:.2}), depois {:.2} (80%: {:.2})", a.0, a.1, b.0, b.1);
+            assert!(b.0 < 0.15 && b.0 < a.0 * 0.5);
         }
     }
     /// Cada controle de "Minha voz" faz so o que diz, e mexer nele falando nao estala.

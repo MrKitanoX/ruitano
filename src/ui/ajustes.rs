@@ -158,6 +158,7 @@ impl App {
         for (name, what, url) in CREDITS {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
             let o = ui.interact(r, Id::unique(("credito", name)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            say(&o, egui::Role::Link, name, None);
             if o.hovered() { ui.painter().rect_filled(r, 0.0, p.hover); }
             ui.painter().text(pos2(r.left() + PAD, r.top() + 7.0), Align2::LEFT_TOP, name, theme::strong(13.5), p.text);
             let g = galley(ui, what, theme::body(12.0), p.text2, r.width() - PAD * 2.0 - 20.0, 1);

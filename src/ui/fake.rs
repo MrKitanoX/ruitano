@@ -41,7 +41,7 @@ impl Fake {
         ] };
         let apps = [("Spotify.exe", "Spotify", true), ("chrome.exe", "Google Chrome", true), ("vlc.exe", "VLC media player", false)]
             .iter().enumerate().map(|(i, a)| AppInfo { exe: a.0.into(), title: a.1.into(), pid: i as u32 + 10, playing: a.2 }).collect();
-        Lists { ready: true, apps_ready: true, autostart: false, mics, apps, blocked: self.is("blocked"),
+        Lists { open: windows_open(), ready: true, apps_ready: true, autostart: false, mics, apps, blocked: self.is("blocked"),
             ears: match self.0.as_str() { "call" => vec![Listener { title: "Discord".into(), clean: true }], "calls" => ["Discord", "Google Chrome", "OBS Studio"].map(|t| Listener { title: t.into(), clean: true }).into(), "call-direto" => vec![Listener { title: "Discord".into(), clean: false }], _ => vec![] },
             cable: Some(CableInfo { mic_id: String::new(), installed: !self.no_cable(), renamed: Some(!self.is("cabo-original")), mic_name: if self.is("cabo-original") { "CABLE Output (VB-Audio Virtual Cable)" } else { "RUITANO Microfone (VB-Audio Virtual Cable)" }.into(), is_default_output: self.is("mute") || self.is("comm"), only_comm: self.is("comm"), off: self.0.starts_with("offcable").then(|| ("RUITANO Entrada".into(), true)) }) }
     }

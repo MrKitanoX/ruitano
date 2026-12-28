@@ -1,13 +1,13 @@
 //! Aba Transmitir: som de um aplicativo, os sons do usuario e o editor de cada um. Tambem a captura de teclas.
 use super::{state::Lists, sys, tabs::GAP, theme::{self, Pal}, view::{hint, label_value, line, text, Hero}, widgets::*, App};
-use crate::{dsp::efeitos::EFFECTS, platform::{self, Ask}, sons::{inside, Pad, MAX_PADS, MIN_CLIP, PHOTO}};
+use crate::{dsp::{efeitos::EFFECTS, prontos::SOUNDS}, platform::{self, Ask}, sons::{inside, Pad, MAX_PADS, MIN_CLIP, PHOTO}};
 use egui::{epaint::RectShape, pos2, vec2, Align2, Color32, ColorImage, CursorIcon, Id, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui};
-use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 
 /// De quem e a tecla que esta sendo definida.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Slot { Act(usize), Effect(usize), Pad(u32), Profile(u32), /** segurar para falar */ Talk }
-pub(super) enum Done { /** copia de seguranca gravada, e uma lida */ Saved(Result<PathBuf, String>), Back(Result<Box<crate::copia::Restored>, String>), Paths(Vec<PathBuf>), Sound(u32, String, Option<(String, f32, f32)>), Picture(u32, Option<String>), Peaks(u32, Option<(Vec<f32>, f32)>) }
+pub enum Slot { Act(usize), Effect(usize), Pad(u32), Profile(u32), Voice(u32), /** sortear um som da categoria, na ordem de `Board::groups` */ Group(usize), /** segurar para falar */ Talk }
+pub(super) enum Done { /** acabou de gravar */ Recorded(u32, Option<(String, f32, f32)>), /** volume medido de novo, para este trecho */ Level(u32, (f32, f32), Option<f32>), /** copia de seguranca gravada, e uma lida */ Saved(Result<PathBuf, String>), Back(Result<Box<crate::copia::Restored>, String>), Paths(Vec<PathBuf>), Sound(u32, String, Option<(String, f32, f32)>), Picture(u32, Option<String>), Peaks(u32, Option<(Vec<f32>, f32)>) }
 
 #[derive(Default)]
 pub struct Pads {
@@ -27,7 +27,14 @@ pub struct Pads {
     find: String,
     capture: Option<(Slot, sys::Keys)>,
     refused: Option<(Slot, String)>,
+    /// so os sons desta categoria; vazio = todos
+    group: String,
+    recording: Option<Arc<Recording>>,
+    /// (som, trecho) cujo volume ja foi medido
+    leveled: Option<(u32, (f32, f32))>,
 }
+#[derive(Default)]
+struct Recording { stop: AtomicBool, secs: AtomicU32, level: AtomicU32 }
 impl Pads {
     /// Abre o editor de um som.
     pub fn open(&mut self, id: Option<u32>) { self.edit = id; }
@@ -35,7 +42,7 @@ impl Pads {
     pub fn query(&self) -> &str { &self.find }
     /// Nenhuma tecla sendo definida.
     pub fn idle(&self) -> bool { self.capture.is_none() }
-    pub fn leave(&mut self) { (self.edit, self.sure, self.capture, self.refused, self.problem) = (None, false, None, None, None); }
+    pub fn leave(&mut self) { self.leveled = None; (self.edit, self.sure, self.capture, self.refused, self.problem) = (None, false, None, None, None); }
     /// Algo sendo lido ou gravado agora.
     pub fn busy(&self) -> bool { self.busy.load(Relaxed) != 0 }
     pub(super) fn spawn(&self, ctx: &egui::Context, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
@@ -88,6 +95,7 @@ fn fine(s: f32) -> String { let d = (s * 10.0).round() as u32; format!("{}:{:02}
 /// Devolve (segundo mostrado, para onde pular).
 fn seek_bar(ui: &mut Ui, p: &Pal, id: Id, r: Rect, at: f32, pad: &Pad, (full, rest): (Color32, Color32)) -> (f32, Option<f32>) {
     let o = ui.interact(r, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    say(&o, egui::Role::Slider, "Posição do som", None);
     let secs = pad.secs.max(0.01);
     let mouse = o.interact_pointer_pos().map(|m| ((m.x - r.left()) / r.width()).clamp(0.0, 1.0) * secs);
     let held = o.dragged() || o.is_pointer_button_down_on();
@@ -135,6 +143,14 @@ impl App {
         }
         for d in todo {
             match d {
+                Done::Recorded(id, r) => {
+                    self.pads.recording = None;
+                    match r {
+                        Some((file, secs, level)) => { self.m.board.pads.push(Pad { id, name: format!("Gravação {id}"), file, secs, level, ..Default::default() }); self.m.board_now(); self.pads.leave(); if self.tab == super::tabs::Tab::Cast { self.pads.edit = Some(id); } }
+                        None => self.pads.problem = Some("Não ouvi nada para guardar. Veja se o seu microfone não está mudo.".into()),
+                    }
+                }
+                Done::Level(id, clip, r) => if let (Some(g), Some(x)) = (r, self.m.board.pads.iter_mut().find(|x| x.id == id && x.clip() == clip)) { x.level = g; self.m.board_dirty = Some(Instant::now()); },
                 Done::Saved(r) => self.backup_saved(r),
                 Done::Back(r) => self.backup_back(r),
                 Done::Paths(v) => {
@@ -147,7 +163,7 @@ impl App {
                         done(Done::Sound(id, name.trim().chars().take(40).collect(), platform::import(&p, id)));
                     });
                 }
-                Done::Sound(id, name, Some((file, secs, level))) => { self.pads.find.clear(); self.m.board.pads.push(Pad { id, name: if name.is_empty() { format!("Som {id}") } else { name }, file, secs, level, ..Default::default() }); self.m.board_now(); }
+                Done::Sound(id, name, Some((file, secs, level))) => { self.pads.find.clear(); let ready = SOUNDS.iter().find(|s| s.0 == name && file.ends_with(".wav")); self.m.board.pads.push(Pad { id, group: ready.map_or(String::new(), |s| s.1.into()), back: ready.is_some_and(|s| s.2), name: if name.is_empty() { format!("Som {id}") } else { name }, file, secs, level, ..Default::default() }); self.m.board_now(); }
                 Done::Sound(_, name, None) => self.pads.problem = Some(format!("Não consegui abrir “{name}”. O arquivo pode estar protegido, danificado ou sem som.")),
                 Done::Peaks(id, r) => if let (Some((bars, secs)), Some(k)) = (r, self.pads.peaks.as_mut().filter(|k| k.0 == id)) {
                     k.1 = bars;
@@ -158,7 +174,37 @@ impl App {
                 Done::Picture(_, None) => self.pads.problem = Some("Não consegui abrir essa foto.".into()),
             }
         }
+        self.relevel(ctx);
         self.capture(ctx);
+    }
+    /// O trecho mudou e o mouse soltou: um pedaco baixo de um som alto precisa do volume dele, nao do arquivo todo.
+    fn relevel(&mut self, ctx: &egui::Context) {
+        let Some(pad) = self.pads.edit.and_then(|id| self.m.board.pad(id)) else { return };
+        let now = (pad.id, pad.clip());
+        if self.pads.leveled.is_none_or(|l| l.0 != now.0) { self.pads.leveled = Some(now); }
+        if self.pads.leveled == Some(now) || self.pads.busy() || self.m.fake || ctx.input(|i| i.pointer.any_down()) { return; }
+        self.pads.leveled = Some(now);
+        if let Some(f) = inside(&pad.file) { self.pads.spawn(ctx, move |done| done(Done::Level(now.0, now.1, platform::loudness(&f, now.1)))); }
+    }
+    fn next_pad(&mut self) -> Option<u32> {
+        if self.m.board.pads.len() >= MAX_PADS { self.pads.problem = Some(format!("Cabem até {MAX_PADS} sons.")); return None; }
+        self.m.board.next_id = self.m.board.next_id.max(1) + 1;
+        Some(self.m.board.next_id - 1)
+    }
+    /// Grava o que a call ouve; sem o microfone virtual, o microfone direto.
+    fn record(&mut self, ctx: &egui::Context, lists: &Lists) {
+        let Some(id) = self.next_pad() else { return };
+        self.pads.problem = None;
+        let mic = lists.cable.as_ref().filter(|c| c.installed && !c.mic_id.is_empty()).map(|c| c.mic_id.clone()).or(self.m.cfg.mic_id.clone());
+        let r = Arc::new(Recording::default());
+        self.pads.recording = Some(r.clone());
+        self.pads.spawn(ctx, move |done| done(Done::Recorded(id, platform::record(mic.as_deref(), id, &r.stop, &|secs, level| { r.secs.store(secs as u32, Relaxed); r.level.store(level.to_bits(), Relaxed); }))));
+    }
+    /// Os que ainda faltam na lista.
+    fn missing(&self) -> Vec<usize> { SOUNDS.iter().enumerate().filter(|(_, s)| !self.m.board.pads.iter().any(|p| p.name == s.0)).map(|(i, _)| i).collect() }
+    fn add_ready(&mut self, ctx: &egui::Context) {
+        let jobs: Vec<(usize, u32)> = self.missing().into_iter().map_while(|i| Some((i, self.next_pad()?))).collect();
+        self.pads.spawn(ctx, move |done| for (i, id) in jobs { done(Done::Sound(id, SOUNDS[i].0.into(), platform::store(&SOUNDS[i].3(), id))); });
     }
 
     fn capture(&mut self, ctx: &egui::Context) {
@@ -169,7 +215,7 @@ impl App {
         self.pads.capture = None;
         self.set_key(slot, k);
     }
-    fn key_of(&self, s: Slot) -> u32 { match s { Slot::Talk => self.m.board.talk, Slot::Profile(id) => self.m.board.profile(id).map_or(0, |p| p.key), Slot::Act(i) => self.m.board.keys[i], Slot::Effect(i) => self.m.board.effect_key(EFFECTS[i].0), Slot::Pad(id) => self.m.board.pad(id).map_or(0, |p| p.key) } }
+    fn key_of(&self, s: Slot) -> u32 { match s { Slot::Voice(id) => self.m.board.voice(id).map_or(0, |v| v.key), Slot::Group(i) => self.m.board.groups().get(i).and_then(|g| self.m.board.group_keys.get(*g)).copied().unwrap_or(0), Slot::Talk => self.m.board.talk, Slot::Profile(id) => self.m.board.profile(id).map_or(0, |p| p.key), Slot::Act(i) => self.m.board.keys[i], Slot::Effect(i) => self.m.board.effect_key(EFFECTS[i].0), Slot::Pad(id) => self.m.board.pad(id).map_or(0, |p| p.key) } }
     fn set_key(&mut self, s: Slot, k: u32) {
         self.pads.refused = None;
         if k == self.key_of(s) { return; }
@@ -179,7 +225,7 @@ impl App {
             else if s != Slot::Talk && !sys::key_free(k) { Some(format!("{} já é usada pelo Windows ou por outro programa.", sys::key_name(k))) }
             else { None };
         if let Some(t) = no { self.pads.refused = Some((s, t)); return; }
-        match s { Slot::Talk => self.m.board.talk = k, Slot::Profile(id) => if let Some(p) = self.m.board.profiles.iter_mut().find(|p| p.id == id) { p.key = k; }, Slot::Act(i) => self.m.board.keys[i] = k, Slot::Effect(i) => { let id = EFFECTS[i].0.to_string(); if k == 0 { self.m.board.effect_keys.remove(&id); } else { self.m.board.effect_keys.insert(id, k); } } Slot::Pad(id) => if let Some(p) = self.m.board.pads.iter_mut().find(|p| p.id == id) { p.key = k } }
+        match s { Slot::Voice(id) => if let Some(v) = self.m.board.voices.iter_mut().find(|v| v.id == id) { v.key = k; }, Slot::Group(i) => if let Some(g) = self.m.board.groups().get(i).map(|g| g.to_string()) { if k == 0 { self.m.board.group_keys.remove(&g); } else { self.m.board.group_keys.insert(g, k); } }, Slot::Talk => self.m.board.talk = k, Slot::Profile(id) => if let Some(p) = self.m.board.profiles.iter_mut().find(|p| p.id == id) { p.key = k; }, Slot::Act(i) => self.m.board.keys[i] = k, Slot::Effect(i) => { let id = EFFECTS[i].0.to_string(); if k == 0 { self.m.board.effect_keys.remove(&id); } else { self.m.board.effect_keys.insert(id, k); } } Slot::Pad(id) => if let Some(p) = self.m.board.pads.iter_mut().find(|p| p.id == id) { p.key = k } }
         self.m.board_now();
     }
     /// Nome a esquerda; tecla, "Definir" e o X para tirar a direita.
@@ -187,7 +233,8 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         let k = self.key_of(s);
         let on = self.pads.capture.as_ref().is_some_and(|c| c.0 == s);
-        ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, name, theme::strong(14.0), p.text);
+        let g = galley(ui, name, theme::strong(14.0), p.text, r.width() - PAD * 2.0 - 160.0, 1);
+        put(ui.painter(), pos2(r.left() + PAD, r.center().y - g.size().y / 2.0), g);
         let label = if on { "Aperte a tecla…".into() } else if k == 0 { "Definir".into() } else { sys::key_name(k) };
         let bw = (text_width(ui, &label, theme::strong(13.0)) + 28.0).max(84.0);
         let mut x = r.right() - PAD;
@@ -213,18 +260,45 @@ impl App {
     pub(super) fn cast_tab(&mut self, ui: &mut Ui, p: &Pal, h: &Hero, lists: &Lists) {
         if let Some(id) = self.pads.edit { if self.m.board.pad(id).is_some() { return self.pad_editor(ui, p, h, id); } self.pads.edit = None; }
         let playing: Vec<u32> = self.m.sh.playing.iter().map(|p| p.load(Relaxed)).filter(|p| *p != 0).collect();
+        let back = playing.iter().all(|id| self.m.board.pad(*id).is_some_and(|p| p.back));
         let sub = match playing.len() { 0 => "Sons e aplicativos na sua call.".to_string(), 1 => "Tocando 1 som na call.".into(), n => format!("Tocando {n} sons na call.") };
-        if self.head(ui, p, h, "Transmitir", &sub, (!playing.is_empty()).then_some("Parar tudo")) { self.m.send(Ask::StopAll, 0); }
+        if self.head(ui, p, h, "Transmitir", &sub, (!back).then_some("Parar tudo")) { self.m.send(Ask::StopAll, 0); }
 
         let mut changed = self.app_audio(ui, p, lists);
         changed |= self.cast_effect(ui, p);
+        line(ui, p);
+        ui.add_space(12.0);
+        label_value(ui, p, "Volume dos sons na call", &format!("{}%", (self.m.cfg.pads_volume * 100.0).round()), 14.0);
+        changed |= slider(ui, p, "volume-sons", &mut self.m.cfg.pads_volume, Scale::Linear(2.0), true);
+        ui.add_space(4.0);
+        label_value(ui, p, "Volume dos sons no meu fone", &if self.m.cfg.pads_monitor == 0.0 { "Mudo".to_string() } else { format!("{}%", (self.m.cfg.pads_monitor * 100.0).round()) }, 14.0);
+        changed |= slider(ui, p, "volume-fone", &mut self.m.cfg.pads_monitor, Scale::Linear(1.0), true);
+        ui.add_space(4.0);
         line(ui, p);
 
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
         ui.painter().text(pos2(r.left() + PAD, r.center().y + 2.0), Align2::LEFT_CENTER, "Seus sons", theme::strong(14.0), p.text);
         let busy = self.pads.busy.load(Relaxed) != 0;
         let b = Rect::from_min_size(pos2(r.right() - PAD - 92.0, r.center().y - 15.0), vec2(92.0, 34.0));
-        if button(ui, Id::unique("adicionar"), b, if busy { "Lendo…" } else { "Adicionar" }, p.on, p.on_knob, p.on, p.focus) && !busy { self.pads.ask_files(ui.ctx(), None); }
+        let rec = self.pads.recording.clone();
+        if button(ui, Id::unique("adicionar"), b, if busy && rec.is_none() { "Lendo…" } else { "Adicionar" }, p.on, p.on_knob, p.on, p.focus) && !busy { self.pads.ask_files(ui.ctx(), None); }
+        let g = Rect::from_min_size(pos2(b.left() - 84.0, b.top()), vec2(76.0, 34.0));
+        if rec.is_none() && busy { button_off(ui, g, "Gravar", p.field, p.off_knob, p.line); }
+        else if button(ui, Id::unique("gravar"), g, if rec.is_some() { "Parar" } else { "Gravar" }, p.field, p.text, p.field_line, p.focus) {
+            match &rec { Some(r) => r.stop.store(true, Relaxed), None => self.record(ui.ctx(), lists) }
+        }
+        if let Some(rec) = &rec {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+            let q = Rect::from_min_max(pos2(r.left() + PAD, r.top()), pos2(r.right() - PAD, r.bottom() - 10.0));
+            ui.painter().rect_filled(q, 8.0, p.warn_bg);
+            ui.painter().circle_filled(pos2(q.left() + 16.0, q.center().y), 5.0, p.warn_fg);
+            ui.painter().text(pos2(q.left() + 30.0, q.center().y), Align2::LEFT_CENTER, format!("Gravando sua voz, {}", clock(rec.secs.load(Relaxed) as f32)), theme::strong(13.0), p.warn_fg);
+            let f = (f32::from_bits(rec.level.load(Relaxed)) * 6.0).clamp(0.0, 1.0);
+            let bar = Rect::from_min_max(pos2(q.right() - 96.0, q.center().y - 3.0), pos2(q.right() - 14.0, q.center().y + 3.0));
+            ui.painter().rect_filled(bar, 3.0, p.warn_fg.gamma_multiply(0.25));
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, 6.0)), 3.0, p.warn_fg);
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
         if let Some(t) = &self.pads.problem { hint(ui, p, t); ui.add_space(10.0); }
         if self.m.board.disk == crate::sons::Disk::Unread { hint(ui, p, "Outro programa está segurando a sua lista de sons. Eles continuam guardados e voltam sozinhos."); ui.add_space(10.0); }
 
@@ -243,7 +317,13 @@ impl App {
         let find = if self.m.board.pads.len() >= FIND_FROM { self.find_ui(ui, p); self.pads.find.clone() } else { String::new() };
         if !self.m.board.pads.is_empty() { self.player(ui, p); }
         let w = (ui.available_width() - PAD * 2.0 - GAP * 2.0) / 3.0;
-        let ids = self.m.board.shown(&find);
+        let mut ids = self.m.board.shown(&find);
+        let groups: Vec<String> = self.m.board.groups().into_iter().map(str::to_string).collect();
+        if !groups.contains(&self.pads.group) { self.pads.group.clear(); }
+        if !groups.is_empty() && find.is_empty() {
+            self.groups_ui(ui, p, &groups);
+            if !self.pads.group.is_empty() { ids.retain(|id| self.m.board.pad(*id).is_some_and(|p| p.group == self.pads.group)); }
+        }
         if ids.is_empty() && !find.is_empty() { text(ui, &format!("Nenhum som com “{}”.", find.trim()), theme::body(13.0), p.text2, 2); }
         for row in ids.chunks(3) {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), w + 44.0), Sense::hover());
@@ -252,14 +332,48 @@ impl App {
                 self.pad_card(ui, p, Rect::from_min_size(pos2(r.left() + PAD + col as f32 * (w + GAP), r.top()), vec2(w, w)), *id);
             }
         }
-        ui.add_space(12.0);
-        label_value(ui, p, "Volume na call", &format!("{}%", (self.m.cfg.pads_volume * 100.0).round()), 14.0);
-        changed |= slider(ui, p, "volume-sons", &mut self.m.cfg.pads_volume, Scale::Linear(2.0), true);
-        ui.add_space(4.0);
-        label_value(ui, p, "Volume no meu fone", &if self.m.cfg.pads_monitor == 0.0 { "Mudo".to_string() } else { format!("{}%", (self.m.cfg.pads_monitor * 100.0).round()) }, 14.0);
-        changed |= slider(ui, p, "volume-fone", &mut self.m.cfg.pads_monitor, Scale::Linear(1.0), true);
+        let left = self.missing().len();
+        if left > 0 && !busy && self.m.board.disk != crate::sons::Disk::Unread {
+            ui.add_space(6.0);
+            let t = if left == SOUNDS.len() { format!("{left} sons prontos") } else { format!("Mais {left} sons prontos") };
+            let some = self.missing().iter().take(3).map(|i| SOUNDS[*i].0).collect::<Vec<_>>().join(", ");
+            if row_button(ui, p, "sons-prontos", &t, &format!("{some}{}", if left > 3 { " e outros." } else { "." }), "Colocar") { self.add_ready(ui.ctx()); }
+        }
         ui.add_space(12.0);
         if changed { self.m.changed(); }
+    }
+    /// Etiquetas das categorias, o sorteio e a tecla dele.
+    fn groups_ui(&mut self, ui: &mut Ui, p: &Pal, groups: &[String]) {
+        let (left, right) = (ui.max_rect().left() + PAD, ui.max_rect().right() - PAD);
+        let names: Vec<(String, &str)> = std::iter::once((String::new(), "Todos")).chain(groups.iter().map(|g| (g.clone(), g.as_str()))).collect();
+        let ws: Vec<f32> = names.iter().map(|n| (text_width(ui, n.1, theme::strong(12.5)) + 24.0).min(right - left)).collect();
+        let mut rows = vec![vec![]];
+        let mut x = left;
+        for (i, w) in ws.iter().enumerate() {
+            if x + w > right && x > left { rows.push(vec![]); x = left; }
+            if let Some(r) = rows.last_mut() { r.push((i, x)); }
+            x += w + 6.0;
+        }
+        for row in rows {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+            for (i, x) in row {
+                let q = Rect::from_min_size(pos2(x, r.top()), vec2(ws[i], 28.0));
+                let on = names[i].0 == self.pads.group;
+                let o = ui.interact(q, Id::unique(("categoria", &names[i].0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                say(&o, egui::Role::RadioButton, names[i].1, Some(on));
+                let (bg, fg) = if on { (p.on, p.on_knob) } else { (if o.hovered() { p.hover } else { p.field }, p.text) };
+                ui.painter().rect(q, 14.0, bg, Stroke::new(1.0, if on { p.on } else { p.field_line }), StrokeKind::Inside);
+                let g = galley(ui, names[i].1, theme::strong(12.5), fg, q.width() - 20.0, 1);
+                put(ui.painter(), q.center() - g.size() / 2.0, g);
+                focus_ring(ui, &o, q, 14.0, p.focus);
+                if o.clicked() { self.pads.group = names[i].0.clone(); }
+            }
+        }
+        let at = groups.iter().position(|g| *g == self.pads.group);
+        let (t, d) = match at { Some(i) => (format!("Sortear {}", groups[i]), "Toca um som qualquer desta categoria."), None => ("Sortear um som".into(), "Toca um som qualquer da sua lista.") };
+        if row_button(ui, p, "sortear", &t, d, "Sortear") { self.m.send(Ask::Draw, at.map_or(0, |i| i as u32 + 1)); }
+        if let Some(i) = at { self.key_row(ui, p, Slot::Group(i), "Tecla para sortear"); }
+        ui.add_space(6.0);
     }
 
     /// Campo de busca. Enter toca o primeiro da lista; Esc e o X limpam.
@@ -338,10 +452,12 @@ impl App {
 
         // o fundo primeiro: as alcas ficam por cima e ganham o clique
         let o = ui.interact(q, Id::unique(("onda", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&o, egui::Role::Slider, "Ouvir a partir daqui", None);
         let (mut s, mut e) = pad.clip();
         let grip = |ui: &mut Ui, name: &str, t: f32| {
             let h = Rect::from_center_size(pos2(x_of(t), q.center().y), vec2(16.0, 60.0));
             let g = ui.interact(h, Id::unique((name, id)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
+            say(&g, egui::Role::Slider, if name == "alca-comeco" { "Começo do trecho" } else { "Fim do trecho" }, None);
             let mut v = t;
             if g.dragged() { if let Some(m) = g.interact_pointer_pos() { v = t_of(m.x); } }
             if g.has_focus() {
@@ -414,6 +530,7 @@ impl App {
     fn pad_card(&mut self, ui: &mut Ui, p: &Pal, q: Rect, id: u32) {
         let Some(pad) = self.m.board.pad(id).cloned() else { return };
         let o = ui.interact(q, Id::unique(("som", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&o, egui::Role::Button, &pad.name, None);
         let at = self.spot(id);
         self.cover(ui, q, &pad);
         if let Some(t) = at {
@@ -433,6 +550,7 @@ impl App {
 
         let e = Rect::from_min_size(pos2(q.right() - 33.0, q.top() + 5.0), vec2(28.0, 28.0));
         let eo = ui.interact(e, Id::unique(("editar", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&eo, egui::Role::Button, &format!("Editar {}", pad.name), None);
         ui.painter().circle_filled(e.center(), 13.0, Color32::from_black_alpha(if eo.hovered() { 235 } else { 165 }));
         let c = e.center();
         let s = Stroke::new(2.6, Color32::WHITE);
@@ -443,6 +561,7 @@ impl App {
 
         let f = Rect::from_min_size(q.min + vec2(5.0, 5.0), vec2(28.0, 28.0));
         let fo = ui.interact(f, Id::unique(("favorito", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&fo, egui::Role::Button, &format!("Favorito {}", pad.name), Some(pad.fav));
         if pad.fav || fo.has_focus() || ui.rect_contains_pointer(q) {
             ui.painter().circle_filled(f.center(), 13.0, Color32::from_black_alpha(if fo.hovered() { 235 } else { 165 }));
             star(ui, f.center(), 8.0, pad.fav);
@@ -455,7 +574,7 @@ impl App {
 
         let n = galley(ui, &pad.name, theme::strong(13.0), p.text, q.width(), 1);
         put(ui.painter(), pos2(q.left(), q.bottom() + 4.0), n);
-        let d = if pad.key != 0 { sys::key_name(pad.key) } else { let (s, e) = pad.clip(); clock(e - s) };
+        let d = if pad.key != 0 { sys::key_name(pad.key) } else if pad.back { "Fundo".into() } else { let (s, e) = pad.clip(); clock(e - s) };
         let d = galley(ui, &d, theme::body(12.0), p.text2, q.width(), 1);
         put(ui.painter(), pos2(q.left(), q.bottom() + 21.0), d);
     }
@@ -500,8 +619,22 @@ impl App {
         ui.add_space(4.0);
         line(ui, p);
         switch_row(ui, p, "favorito", "Favorito", "Fica no começo da lista.", &mut pad.fav);
-        switch_row(ui, p, "repetir", "Repetir sem parar", "", &mut pad.repeat);
+        switch_row(ui, p, "fundo", "Som de fundo", "Fica repetindo por baixo da sua voz. “Parar tudo” não o tira.", &mut pad.back);
+        if !pad.back { switch_row(ui, p, "repetir", "Repetir sem parar", "", &mut pad.repeat); }
         switch_row(ui, p, "recomecar", "Apertar de novo recomeça", if pad.restart { "" } else { "Agora, apertar de novo para o som." }, &mut pad.restart);
+        line(ui, p);
+        ui.add_space(12.0);
+        text(ui, "Categoria", theme::strong(14.0), p.text, 1);
+        ui.add_space(6.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        field(ui, p, Rect::from_min_size(pos2(r.left() + PAD, r.top()), vec2(r.width() - PAD * 2.0, 36.0)), Id::unique("categoria-som"), &mut pad.group, 20, "Memes, Jogo, Música…");
+        let others: Vec<String> = self.m.board.groups().into_iter().filter(|g| *g != pad.group && !pad.group.contains(g)).take(3).map(str::to_string).collect();
+        if !others.is_empty() {
+            ui.add_space(8.0);
+            let names: Vec<&str> = others.iter().map(String::as_str).collect();
+            if let Some(i) = choose(ui, p, "categorias", &names, usize::MAX) { pad.group = others[i].clone(); }
+        }
+        ui.add_space(12.0);
         line(ui, p);
 
         ui.add_space(14.0);
@@ -551,6 +684,7 @@ fn star(ui: &Ui, c: egui::Pos2, r: f32, full: bool) {
 }
 fn cross(ui: &mut Ui, p: &Pal, id: Id, r: Rect) -> bool {
     let o = ui.interact(r, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    say(&o, egui::Role::Button, "Tirar", None);
     if o.hovered() { ui.painter().rect_filled(r, 8.0, p.hover); }
     let (c, s) = (r.center(), Stroke::new(1.6, p.text2));
     ui.painter().line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], s);

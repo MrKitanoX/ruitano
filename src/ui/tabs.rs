@@ -39,6 +39,7 @@ impl App {
         self.note = None;
         self.m.live.watch.store(t == Tab::Cast, Relaxed);
         self.m.live.apps_open.store(false, Relaxed);
+        if self.m.live.profiles.swap(t == Tab::Profiles, Relaxed) != (t == Tab::Profiles) && t == Tab::Profiles { let _ = self.m.cmd.send(super::state::Cmd::Refresh); }
     }
 
     /// Titulo da aba. Devolve o clique no botao da direita, se houver um.
@@ -75,6 +76,7 @@ impl App {
                 let (id, name, _) = &EFFECTS[i];
                 let q = Rect::from_min_size(pos2(r.left() + PAD + col as f32 * (w + GAP), r.top()), vec2(w, 62.0));
                 let o = ui.interact(q, Id::unique(("efeito", *id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                say(&o, egui::Role::RadioButton, name, Some(i == cur));
                 let sel = i == cur;
                 let (bg, fg, ink) = if sel { (p.on, p.on_knob, p.on_knob) } else { (if o.hovered() { p.hover } else { p.field }, p.text, p.text2) };
                 ui.painter().rect(q, 10.0, bg, Stroke::new(1.0, if sel { p.on } else { p.line }), StrokeKind::Inside);
@@ -93,53 +95,26 @@ impl App {
                 }
             }
         }
-        changed |= self.mine_card(ui, p, cur == MINE);
-        ui.add_space(8.0);
-        if cur == MINE { changed |= self.mine_ui(ui, p); } else {
+        if cur != MINE {
+        ui.add_space(4.0);
         label_value(ui, p, "Força", &format!("{}%", (self.m.cfg.effect_amount * 100.0).round()), 14.0);
         changed |= slider(ui, p, "forca-efeito", &mut self.m.cfg.effect_amount, Scale::Linear(1.0), cur != 0);
         text(ui, if cur == 0 { "Escolha um efeito para ajustar." } else { "Todo mundo na call ouve você assim." }, theme::body(12.5), p.text2, 1);
         }
         ui.add_space(8.0);
-        if cur != 0 {
-            line(ui, p);
-            self.key_row(ui, p, super::pads::Slot::Effect(cur), &if cur == MINE { "Tecla da minha voz".to_string() } else { format!("Tecla de {}", EFFECTS[cur].1) });
-        } else { ui.add_space(4.0); }
+        if cur != 0 && cur != MINE {
+            self.key_row(ui, p, super::pads::Slot::Effect(cur), &format!("Tecla de {}", EFFECTS[cur].1));
+            ui.add_space(4.0);
+        }
+        line(ui, p);
+        changed |= self.voices_ui(ui, p, cur == MINE);
+        ui.add_space(12.0);
         line(ui, p);
         self.test_ui(ui, p, false);
         line(ui, p);
         ui.add_space(12.0);
         text(ui, if self.m.cfg.cast_fx { "O efeito entra depois do filtro de ruído. Ele também muda os sons e o aplicativo que você transmite; dá para desligar isso em Transmitir." } else { "O efeito entra depois do filtro de ruído e só muda a sua voz. Para mudar também os sons e o aplicativo, ligue em Transmitir." }, theme::body(12.5), p.text2, 3);
         if changed { self.m.changed(); }
-    }
-
-    /// Cartao largo do efeito que a pessoa monta.
-    fn mine_card(&mut self, ui: &mut Ui, p: &Pal, sel: bool) -> bool {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
-        let q = r.shrink2(vec2(PAD, 0.0));
-        let o = ui.interact(q, Id::unique(("efeito", EFFECTS[MINE].0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let (bg, fg, ink) = if sel { (p.on, p.on_knob, p.on_knob) } else { (if o.hovered() { p.hover } else { p.field }, p.text, p.text2) };
-        ui.painter().rect(q, 10.0, bg, Stroke::new(1.0, if sel { p.on } else { p.line }), StrokeKind::Inside);
-        wave(ui, Rect::from_min_size(pos2(q.right() - 104.0, q.center().y - 14.0), vec2(92.0, 28.0)), MINE, ink);
-        put(ui.painter(), pos2(q.left() + 12.0, q.top() + 11.0), galley(ui, EFFECTS[MINE].1, theme::strong(14.0), fg, q.width() - 130.0, 1));
-        put(ui.painter(), pos2(q.left() + 12.0, q.top() + 32.0), galley(ui, "Monte a sua. Ela fica guardada.", theme::body(12.5), ink, q.width() - 130.0, 1));
-        focus_ring(ui, &o, q, 10.0, p.focus);
-        if o.clicked() { self.m.cfg.effect_on = true; self.m.cfg.effect = EFFECTS[MINE].0.into(); }
-        o.clicked()
-    }
-    fn mine_ui(&mut self, ui: &mut Ui, p: &Pal) -> bool {
-        let mut changed = false;
-        let half = |v: f32| format!("{:+}", v).replace('.', ",").replace('-', "−");
-        for (i, (id, name, low, high)) in [("minha-tom", "Tom", "mais grave", "mais agudo"), ("minha-corpo", "Garganta", "maior", "menor"), ("minha-tremor", "Tremor", "", ""), ("minha-rouca", "Rouquidão", "", ""), ("minha-eco", "Eco", "", "")].into_iter().enumerate() {
-            let v = &mut self.m.cfg.my_voice[i];
-            let max = crate::config::MY_RANGE[i].1;
-            let s = if i > 1 { format!("{}%", (*v * 100.0).round()) } else if *v == 0.0 { "a sua".into() } else { format!("{}, {}", half(*v), if *v < 0.0 { low } else { high }) };
-            label_value(ui, p, name, &s, 14.0);
-            changed |= slider(ui, p, id, v, if i > 1 { Scale::Linear(max) } else { Scale::Db(max) }, true);
-            ui.add_space(4.0);
-        }
-        text(ui, "Garganta menor afina a voz sem mudar o tom; maior engrossa. Dois cliques em Tom ou Garganta voltam para a sua.", theme::body(12.5), p.text2, 3);
-        changed
     }
 
     pub(super) fn keys_tab(&mut self, ui: &mut Ui, p: &Pal, h: &super::view::Hero) {
@@ -157,9 +132,10 @@ impl App {
         line(ui, p);
         ui.add_space(14.0);
         text(ui, "Efeitos de voz", theme::strong(14.0), p.text, 1);
-        text(ui, "Um toque liga o efeito, outro toque volta à sua voz.", theme::body(12.5), p.text2, 1);
-        ui.add_space(4.0);
-        for i in ORDER.into_iter().skip(1).chain([MINE]) { self.key_row(ui, p, super::pads::Slot::Effect(i), EFFECTS[i].1); }
+        text(ui, if self.m.cfg.effect_hold { "O efeito vale enquanto você segura a tecla." } else { "Um toque liga o efeito, outro toque volta à sua voz." }, theme::body(12.5), p.text2, 1);
+        if switch_row(ui, p, "segurar-efeito", "Só enquanto eu seguro a tecla", "Solte e a sua voz volta.", &mut self.m.cfg.effect_hold) { self.m.changed(); }
+        for (id, name) in self.m.board.voices.iter().map(|v| (v.id, v.name.clone())).collect::<Vec<_>>() { self.key_row(ui, p, super::pads::Slot::Voice(id), &name); }
+        for i in ORDER.into_iter().skip(1).chain([MINE]) { self.key_row(ui, p, super::pads::Slot::Effect(i), if i == MINE { "A última voz que usei" } else { EFFECTS[i].1 }); }
         ui.add_space(6.0);
         line(ui, p);
         ui.add_space(14.0);
@@ -172,6 +148,11 @@ impl App {
         ] { text(ui, s, theme::body(12.5), p.text2, 4); ui.add_space(6.0); }
         ui.add_space(6.0);
         for (_, name, cmd) in ACTS { self.copy_row(ui, p, name, cmd); }
+        self.copy_row(ui, p, "Só silenciar", "--mudo ligar");
+        self.copy_row(ui, p, "Só voltar a falar", "--mudo desligar");
+        self.copy_row(ui, p, "Sortear um som", "--sortear");
+        for g in self.m.board.groups().into_iter().filter(|g| !g.contains('"')).map(str::to_string).collect::<Vec<_>>() { self.copy_row(ui, p, &format!("Sortear {g}"), &format!("--sortear \"{g}\"")); }
+        for (id, name) in self.m.board.voices.iter().map(|p| (p.id, p.name.clone())).collect::<Vec<_>>() { self.copy_row(ui, p, &format!("Voz {name}"), &format!("--voz {id}")); }
         for (id, name) in self.m.board.profiles.iter().map(|p| (p.id, p.name.clone())).collect::<Vec<_>>() { self.copy_row(ui, p, &format!("Perfil {name}"), &format!("--perfil {id}")); }
         ui.add_space(6.0);
     }
@@ -180,7 +161,8 @@ impl App {
     pub(super) fn copy_row(&mut self, ui: &mut Ui, p: &Pal, name: &str, cmd: &str) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
         let done = self.copied_cmd.as_ref().is_some_and(|(c, t)| c == cmd && t.elapsed() < Duration::from_secs(2));
-        ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, name, theme::body(13.0), p.text);
+        let g = galley(ui, name, theme::body(13.0), p.text, r.width() - PAD * 2.0 - 92.0, 1);
+        put(ui.painter(), pos2(r.left() + PAD, r.center().y - g.size().y / 2.0), g);
         let b = Rect::from_min_size(pos2(r.right() - PAD - 84.0, r.center().y - 15.0), vec2(84.0, 30.0));
         if button(ui, Id::unique(("comando", cmd)), b, if done { "Copiado" } else { "Copiar" }, p.field, p.text, p.field_line, p.focus) {
             let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
@@ -191,7 +173,7 @@ impl App {
 }
 
 /// Um desenho para cada efeito: a mesma onda, do jeito que ele a deixa.
-fn wave(ui: &Ui, r: Rect, i: usize, c: egui::Color32) {
+pub(super) fn wave(ui: &Ui, r: Rect, i: usize, c: egui::Color32) {
     let n = 15;
     let step = r.width() / n as f32;
     for k in 0..n {
@@ -217,6 +199,10 @@ fn wave(ui: &Ui, r: Rect, i: usize, c: egui::Color32) {
             16 => bell * (0.55 + 0.3 * (x * 2.4).sin()),
             17 => 0.08 + 0.16 * s(3.7),
             18 => bell * (0.3 + 0.7 * s(1.2)),
+            19 => [0.35, 0.35, 0.35, 0.6, 0.6, 0.6, 0.9, 0.9, 0.9, 0.7, 0.7, 0.7, 0.45, 0.45, 0.45][k],
+            20 => 0.45 + 0.3 * s(1.1) + 0.25 * s(2.3),
+            21 => if matches!(k, 4 | 5 | 10) { 0.05 } else { 0.3 + 0.35 * s(1.7) },
+            22 => ((0.2 + 0.8 * s(0.9)) * 4.0).round() / 4.0,
             _ => 0.35 + 0.22 * (x * 0.75).sin(),
         };
         let h = (v.clamp(0.0, 1.0) * r.height()).max(2.5);

@@ -5,7 +5,7 @@ use egui::{Context, ViewportId};
 use std::{error::Error, sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 use winit::{
     application::ApplicationHandler, dpi::{LogicalSize, PhysicalPosition, PhysicalSize}, event::{StartCause, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop}, raw_window_handle::{HasWindowHandle, RawWindowHandle}, window::{Window, WindowButtons, WindowId, WindowLevel},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}, raw_window_handle::{HasWindowHandle, RawWindowHandle}, window::{Window, WindowButtons, WindowId, WindowLevel},
 };
 
 /// Altura com que a janela nasce, antes de se ajustar ao conteudo.
@@ -14,7 +14,8 @@ const HEIGHT: f32 = 660.0;
 const MIN_FRAME: Duration = Duration::from_millis(6);
 
 /// Alguem (egui, outra thread) quer um quadro ate `when`; `pass` descarta pedidos ja atendidos.
-enum Wake { Frame { when: Instant, pass: u64 }, Meter }
+enum Wake { Frame { when: Instant, pass: u64 }, Meter, /** o leitor de tela chamou */ Reader(egui_winit::accesskit_winit::WindowEvent) }
+impl From<egui_winit::accesskit_winit::Event> for Wake { fn from(e: egui_winit::accesskit_winit::Event) -> Self { Wake::Reader(e.window_event) } }
 
 struct Host {
     tick: Option<Box<dyn Fn() + Send + Sync>>,
@@ -23,6 +24,8 @@ struct Host {
     fake: Option<Fake>,
     open: Option<Open>,
     failed: Option<Box<dyn Error>>,
+    /// por onde o leitor de tela fala com a janela
+    reader: EventLoopProxy<Wake>,
 }
 struct Open {
     window: Window,
@@ -50,17 +53,15 @@ pub fn run(sh: &'static Shared) -> Result<(), Box<dyn Error>> {
         let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send_event(Wake::Frame { when: Instant::now() + i.delay, pass: i.current_cumulative_pass_nr });
     });
     let meter = std::sync::Mutex::new(el.create_proxy());
-    let mut h = Host { tick: Some(Box::new(move || { let _ = meter.lock().unwrap_or_else(|e| e.into_inner()).send_event(Wake::Meter); })), ctx, sh, fake: Fake::from_env(), open: None, failed: None };
+    let mut h = Host { tick: Some(Box::new(move || { let _ = meter.lock().unwrap_or_else(|e| e.into_inner()).send_event(Wake::Meter); })), ctx, sh, fake: Fake::from_env(), open: None, failed: None, reader: el.create_proxy() };
     el.run_app(&mut h)?;
     h.failed.map_or(Ok(()), Err)
 }
 
 impl Open {
-    fn new(el: &ActiveEventLoop, ctx: &Context, sh: &'static Shared, fake: Option<Fake>) -> Result<Self, Box<dyn Error>> {
+    fn new(el: &ActiveEventLoop, ctx: &Context, sh: &'static Shared, fake: Option<Fake>, reader: EventLoopProxy<Wake>) -> Result<Self, Box<dyn Error>> {
         theme::install(ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        if fake.is_some() {
-        }
         let cfg = fake.as_ref().map_or_else(crate::config::Config::load, |f| f.config());
         theme::wear(ctx, &cfg);
         let zoom = cfg.zoom;
@@ -80,7 +81,8 @@ impl Open {
         }
         let window = el.create_window(a)?;
         // 2048 de largura: cabe tudo ate 300% de escala e o atlas ocupa 1 MB, nao 4
-        let input = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, el, Some(window.scale_factor() as f32), window.theme(), Some(2048));
+        let mut input = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, el, Some(window.scale_factor() as f32), window.theme(), Some(2048));
+        input.init_accesskit(el, &window, reader); // tem que ser antes de a janela aparecer
         let mut app = App::new(ctx, sh, fake);
         if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) { app.hwnd = h.hwnd.get(); }
         let now = Instant::now();
@@ -164,7 +166,7 @@ impl Host {
 impl ApplicationHandler<Wake> for Host {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.open.is_some() { return; }
-        match Open::new(el, &self.ctx, self.sh, self.fake.clone()) {
+        match Open::new(el, &self.ctx, self.sh, self.fake.clone(), self.reader.clone()) {
             Ok(o) => {
                 if let Some(t) = self.tick.take() { let _ = o.app.m.live.tick.set(t); }
                 self.open = Some(o);
@@ -176,7 +178,15 @@ impl ApplicationHandler<Wake> for Host {
     fn user_event(&mut self, el: &ActiveEventLoop, w: Wake) {
         let Some(o) = &mut self.open else { return };
         if o.app.m.live.quit.load(Relaxed) { return self.close(el); }
-        let Wake::Frame { when, pass } = w else { return o.meter(&self.ctx) };
+        let (when, pass) = match w {
+            Wake::Frame { when, pass } => (when, pass),
+            Wake::Meter => return o.meter(&self.ctx),
+            Wake::Reader(e) => {
+                use egui_winit::accesskit_winit::WindowEvent as E;
+                match e { E::InitialTreeRequested => self.ctx.enable_accesskit(), E::ActionRequested(r) => o.input.on_accesskit_action_request(r), E::AccessibilityDeactivated => self.ctx.disable_accesskit() }
+                return o.ask(Instant::now());
+            }
+        };
         let now = self.ctx.cumulative_pass_nr();
         if now != pass && now != pass + 1 { return; }
         if o.hidden() { o.next = Some(o.next.map_or(when, |n| n.min(when))); } else { o.ask(when); }

@@ -53,6 +53,16 @@ pub fn choose(ui: &mut Ui, p: &Pal, id: &str, names: &[&str], now: usize) -> Opt
     }
     got
 }
+/// Campo de texto de uma linha. `ghost` aparece enquanto esta vazio.
+pub fn field(ui: &mut Ui, p: &Pal, f: Rect, id: Id, value: &mut String, max: usize, ghost: &str) -> Response {
+    ui.painter().rect_filled(f, 8.0, p.field);
+    let q = f.shrink2(vec2(10.0, 8.0));
+    let e = ui.new_child(egui::UiBuilder::new().max_rect(q)).add(egui::TextEdit::singleline(value).id(id).font(theme::body(14.0)).text_color(p.text).char_limit(max).frame(egui::Frame::NONE).desired_width(q.width()));
+    if value.is_empty() { ui.painter().text(pos2(q.left(), f.center().y), Align2::LEFT_CENTER, ghost, theme::body(14.0), p.text2); }
+    let on = e.has_focus();
+    ui.painter().rect_stroke(f, 8.0, Stroke::new(if on { 2.0 } else { 1.0 }, if on { p.focus } else { p.field_line }), StrokeKind::Inside);
+    e
+}
 /// Titulo, explicacao e um botao a direita.
 pub fn row_button(ui: &mut Ui, p: &Pal, id: &str, title: &str, desc: &str, label: &str) -> bool {
     let w = ui.available_width();
@@ -138,7 +148,7 @@ pub fn slider(ui: &mut Ui, p: &Pal, id: &str, v: &mut f32, scale: Scale, active:
         if let Scale::Db(m) = scale { if d != 0.0 { *v = (*v + d * if d.abs() < 10.0 { 0.5 } else { 0.3 }).clamp(-m, m); } }
         else if d != 0.0 { *v = ((*v * 100.0).round() + d).clamp(scale.ends().0 * 100.0, scale.ends().1 * 100.0) / 100.0; }
     }
-    r.widget_info(|| WidgetInfo::slider(true, *v as f64, id));
+    r.widget_info(|| WidgetInfo::slider(true, *v as f64, &id.replace('-', " ")));
     let y = rect.center().y;
     let x = x0 + (x1 - x0) * scale.pos(*v);
     let (full, rest) = if active { (p.on, p.field_line) } else { (p.field_line, p.field_line) };
@@ -194,7 +204,7 @@ pub fn select(ui: &mut Ui, p: &Pal, id: &str, current: &str, items: &[Item], emp
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
     let rect = rect.shrink2(vec2(PAD, 0.0));
     let r = ui.interact(rect, Id::unique(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    r.widget_info(|| { let mut i = WidgetInfo::labeled(Role::ComboBox, true, id); i.current_text_value = Some(current.into()); i });
+    r.widget_info(|| { let mut i = WidgetInfo::labeled(Role::ComboBox, true, id.replace('-', " ")); i.current_text_value = Some(current.into()); i });
     let border = if r.hovered() { p.text2 } else { p.field_line };
     ui.painter().rect(rect, 8.0, p.field, Stroke::new(1.0, border), StrokeKind::Inside);
     let g = galley(ui, current, theme::body(14.0), p.text, rect.width() - 48.0, 1);

@@ -24,6 +24,8 @@ pub struct Lists {
     pub ears: Vec<Listener>,
     pub apps_ready: bool,
     pub autostart: bool,
+    /// programas com janela aberta: (arquivo, nome)
+    pub open: Vec<(String, String)>,
 }
 pub enum Cmd { Refresh, EnsureEngine, /** travou: encerra e abre outro */ Revive, Autostart(bool), RenameCable(bool), Quit }
 
@@ -47,6 +49,8 @@ pub struct Live {
     /// o som falhou varias vezes no ultimo minuto: o PC nao da conta
     pub strain: AtomicBool,
     pub apps_open: AtomicBool,
+    /// tela Perfis aberta: lista os programas abertos
+    pub profiles: AtomicBool,
     /// aba Transmitir aberta: o andamento dos sons redesenha a janela
     pub watch: AtomicBool,
     /// o Windows recusou o nome novo do cabo
@@ -102,7 +106,7 @@ impl Model {
         sh.apply(&cfg);
         let live = Arc::new(Live {
             hist: Mutex::new([(0, 0); COLS]), lists: Default::default(), visible: AtomicBool::new(true), stopped: AtomicBool::new(false), still: AtomicBool::new(false),
-            hwnd: AtomicIsize::new(0), cpu: AtomicU32::new(0), grace: AtomicBool::new(true), mute: AtomicBool::new(false), clip: AtomicBool::new(false), strain: AtomicBool::new(false), apps_open: AtomicBool::new(false), watch: AtomicBool::new(false), rename_failed: AtomicBool::new(false), quit: AtomicBool::new(false), tick: Default::default(),
+            hwnd: AtomicIsize::new(0), cpu: AtomicU32::new(0), grace: AtomicBool::new(true), mute: AtomicBool::new(false), clip: AtomicBool::new(false), strain: AtomicBool::new(false), profiles: AtomicBool::new(false), apps_open: AtomicBool::new(false), watch: AtomicBool::new(false), rename_failed: AtomicBool::new(false), quit: AtomicBool::new(false), tick: Default::default(),
         });
         let (cmd, rx) = mpsc::channel();
         let _ = cmd.send(Cmd::EnsureEngine);
@@ -161,6 +165,9 @@ impl Model {
             if d.disk == Disk::Unread { self.board_retry = Some(Instant::now() + Duration::from_secs(2)); return; }
             self.board = d.join(std::mem::take(&mut self.board));
         }
+        // a tecla de uma categoria que acabou nao pode ficar presa
+        let alive: Vec<String> = self.board.groups().into_iter().map(str::to_string).collect();
+        self.board.group_keys.retain(|g, _| alive.contains(g));
         if self.board.save().is_ok() { platform::send(Ask::Reload, 0); } else { self.board_retry = Some(Instant::now() + Duration::from_secs(5)); }
     }
     /// Vale na hora para o motor; o disco vem 300 ms depois da ultima mudanca.
@@ -247,6 +254,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
             let apps_now = l.apps_open.load(Relaxed);
             let mut n = Lists { ready: true, blocked: sys::mic_blocked(), autostart: platform::autostart_enabled(), apps_ready: old.apps_ready || apps_now, ..(*old).clone() };
             if apps_now { n.apps = platform::list_apps(); }
+            if l.profiles.load(Relaxed) { n.open = platform::windows_open(); }
             if full {
                 scanned = Some(Instant::now());
                 n.mics = platform::list_mics();
