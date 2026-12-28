@@ -150,7 +150,9 @@ pub fn slider(ui: &mut Ui, p: &Pal, id: &str, v: &mut f32, scale: Scale, active:
     }
     r.widget_info(|| WidgetInfo::slider(true, *v as f64, &id.replace('-', " ")));
     let y = rect.center().y;
-    let x = x0 + (x1 - x0) * scale.pos(*v);
+    // mudou sem a mao da pessoa (ajuste, perfil, desfazer): a barra anda ate o lugar novo, para dar para ver
+    let by_hand = r.dragged() || r.is_pointer_button_down_on() || *v != old || r.has_focus();
+    let x = x0 + (x1 - x0) * ui.ctx().animate_value_with_time(r.id.with("anda"), scale.pos(*v), if by_hand { 0.0 } else { 0.6 });
     let (full, rest) = if active { (p.on, p.field_line) } else { (p.field_line, p.field_line) };
     let pt = ui.painter();
     let mid = match scale { Scale::Gain(..) => Some(1.0), Scale::Db(_) => Some(0.0), Scale::Linear(_) => None };

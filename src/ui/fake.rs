@@ -56,7 +56,7 @@ impl Fake {
         if self.is("sons-tecla") { sh.keys_bad[0].store(0x7D, Relaxed); }
         if self.is("sons-toca") { sh.playing[0].store(3, Relaxed); sh.playing_at[0].store(700, Relaxed); }
         if self.is("stopped") { return; }
-        let silent = self.0.starts_with("silent");
+        let (silent, ajuste) = (self.0.starts_with("silent"), self.is("ajuste")); // "ajuste": quieto e depois voz baixa
         if self.testing() { // etapa congelada para fotografar
             sh.test_state.store(self.0.as_bytes()[5] as u32 - b'0' as u32, Relaxed);
             setf(&sh.test_progress, 0.6);
@@ -67,7 +67,7 @@ impl Fake {
             let frase = ((t * 1.3).sin() + 0.6 * (t * 2.9 + 1.0).sin() + 0.5).clamp(0.0, 1.0);
             let word = frase * (0.12 + 0.88 * (t * 9.0).sin().abs() * h(12.99));
             let noise = 0.005 + 0.012 * h(91.7);
-            let (voz, ruido) = if silent { (0.0, 0.0) } else { (0.13 * word, noise) };
+            let (voz, ruido) = if silent { (0.0, 0.0) } else if ajuste { (if i > 115 { 0.03 * word } else { 0.0 }, noise * 0.12) } else { (0.13 * word, noise) };
             setf(&sh.mic_level, voz + ruido);
             setf(&sh.out_level, if sh.enabled.load(Relaxed) != 0 { voz } else { voz + ruido });
             sh.engine_beat.fetch_add(5, Relaxed);

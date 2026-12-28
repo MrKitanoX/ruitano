@@ -99,6 +99,13 @@ struct Volume { /** ruido de fundo do volume automatico (dBFS): desce logo, sobe
 const LOUD: f32 = -14.;
 /// Volume automatico: a altura em que a fala fica (dBFS), e o maximo que uma voz forte desce (dB).
 const STEADY: f32 = -18.;
+/// O valor do controle que leva uma fala desta altura (dBFS) ate a mesma do volume automatico: a conta de `plan` ao contrario.
+pub fn volume_for(l: f32) -> f32 {
+    let need = STEADY - l;
+    let v = if need > 0. { crate::config::VOICE_MAX.powf((need / (LOUD - l).max(20. * crate::config::VOICE_MAX.log10())).min(1.)) } else { 10f32.powf(need / 20.) };
+    let v = (v * 20.).round() / 20.;
+    if (v - 1.).abs() < 0.12 { 1. } else { v.clamp(crate::config::VOICE_MIN, crate::config::VOICE_MAX) }
+}
 const DOWN: f32 = -15.;
 /// Voz que ja chega forte ainda ganha isto (dB) no fim do controle; os picos ficam com a etapa lenta.
 const PUSH: f32 = 4.;
