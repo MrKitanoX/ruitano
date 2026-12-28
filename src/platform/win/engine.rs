@@ -221,9 +221,13 @@ impl Mic {
     }
     /// Lê tudo que chegou; chama `f(quadro, instante da primeira amostra)` a cada 480. Devolve falhas.
     fn drain(&mut self, mut f: impl FnMut(&mut [f32; HOP], i64)) -> Result<u32> {
-        let mut glitches = 0;
+        let (mut glitches, mut n) = (0, 0);
         unsafe {
             while self.cap.GetNextPacketSize()? > 0 {
+                // PC sem fôlego: o próximo pacote chega antes de este acabar. Volta, para a saída e o pedido de
+                // parar também terem vez, e continua logo em seguida.
+                if n == 12 { self.ev.set(); break }
+                n += 1;
                 let (mut p, mut n, mut fl, mut qpc) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
                 self.cap.GetBuffer(&mut p, &mut n, &mut fl, None, Some(&mut qpc))?;
                 if n == 0 { break }
@@ -419,7 +423,7 @@ impl Drop for Reference {
 // ---------------------------------------------------------------- saída e som do app
 
 pub(super) enum Sink { Wasapi { client: IAudioClient, render: IAudioRenderClient, ch: usize, target: u32 }, Null { t0: i64, done: i64 } }
-pub(super) struct Out { pub sink: Sink, pub ev: Ev, pub fifo: DriftFifo, id: String, primed: bool, bad: bool, pace: Option<Pace>, #[cfg(test)] t_end: i64 }
+pub(super) struct Out { pub sink: Sink, pub ev: Ev, pub fifo: DriftFifo, id: String, primed: bool, bad: bool, pace: Option<Pace>, /** última vez que o dispositivo aceitou som */ fed: Instant, #[cfg(test)] t_end: i64 }
 /// Ritmo da saída da call. O comum é guardar dois períodos prontos (20 ms); aqui só um, escrito logo depois que o
 /// Windows consome o anterior. Se o quadro do microfone ainda não chegou, espera por ele em vez de guardar reserva.
 struct Pace { period: i64, target: u32, wait: i64, /** instante em que a saída pediu o quadro atual */ grid: i64, pushed: i64, pending: bool, timer: Ev, /** períodos perdidos há pouco */ missed: u32, missed_at: i64 }
@@ -448,7 +452,7 @@ impl Pace {
 fn timer() -> Result<Ev> { unsafe { CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).map(Ev) } }
 impl Out {
     pub fn null() -> Result<Self> {
-        Ok(Self { sink: Sink::Null { t0: 0, done: 0 }, ev: timer()?, fifo: DriftFifo::new(OUT_FIFO), id: "null".into(), primed: false, bad: false, pace: None, #[cfg(test)] t_end: 0 })
+        Ok(Self { sink: Sink::Null { t0: 0, done: 0 }, ev: timer()?, fifo: DriftFifo::new(OUT_FIFO), id: "null".into(), primed: false, bad: false, pace: None, fed: Instant::now(), #[cfg(test)] t_end: 0 })
     }
     /// `private`: a saída do microfone virtual, que nenhuma captura de som do PC pode ouvir.
     pub fn open(en: &IMMDeviceEnumerator, id: &str, private: bool) -> Result<Self> {
@@ -464,7 +468,7 @@ impl Out {
             let mut period = 0i64;
             client.GetDevicePeriod(Some(&mut period), None)?;
             let target = (2 * (period as u32 * 3 / 625)).max(2 * HOP as u32).min(client.GetBufferSize()?);
-            Ok(Self { sink: Sink::Wasapi { render: client.GetService()?, client, ch, target }, ev, fifo: DriftFifo::new(OUT_FIFO), id: id.into(), primed: false, bad: false, pace: None, #[cfg(test)] t_end: 0 })
+            Ok(Self { sink: Sink::Wasapi { render: client.GetService()?, client, ch, target }, ev, fifo: DriftFifo::new(OUT_FIFO), id: id.into(), primed: false, bad: false, pace: None, fed: Instant::now(), #[cfg(test)] t_end: 0 })
         }
     }
     /// A saída da call: o menor atraso que o dispositivo aguenta. Sem o temporizador, fica no modo comum.
@@ -494,7 +498,7 @@ impl Out {
     }
     fn paced(&mut self) -> Result<u32> {
         let mut g = 0;
-        let Self { sink, fifo, primed, pace: Some(p), .. } = self else { return Ok(0) };
+        let Self { sink, fifo, primed, pace: Some(p), fed, .. } = self else { return Ok(0) };
         loop {
             let now = now_samples();
             let owed = match sink {
@@ -510,7 +514,8 @@ impl Out {
                     pad + HOP as u32 <= p.target
                 }
             };
-            if !owed { return Ok(g) }
+            // Cheio há muito tempo: o driver parou de consumir sem dar erro nenhum. Reabrir é o que resolve.
+            if !owed { return if fed.elapsed() > STALL { Err(AUDCLNT_E_DEVICE_INVALIDATED.into()) } else { Ok(g) } }
             if !p.pending && p.ask(now) && *primed && p.period == HOP as i64 && p.target == HOP as u32 && matches!(sink, Sink::Wasapi { .. }) {
                 g += 1;
                 if p.miss(now) { p.target += p.period as u32; Self::write(sink, None)?; }
@@ -530,10 +535,12 @@ impl Out {
             #[cfg(test)]
             if tests::SINK.lock().unwrap().is_some() { b.fill(0.) }
             Self::write(sink, Some(&b))?;
+            *fed = Instant::now();
             p.pending = false;
         }
     }
     pub fn start(&mut self) -> Result<()> {
+        self.fed = Instant::now();
         unsafe {
             match &mut self.sink {
                 Sink::Wasapi { client, render, .. } => {
@@ -1066,6 +1073,8 @@ impl Retry {
     /// O stream aberto morreu: se durou, a espera volta ao mínimo.
     fn died(&mut self) { if self.ok_at.elapsed() > Duration::from_secs(10) { self.wait = Self::MIN } self.failed() }
     fn ok(&mut self) { self.ok_at = Instant::now() }
+    /// Já falhou várias vezes seguidas: abrir por um instante não quer dizer que voltou.
+    fn shaky(&self, open: bool) -> bool { self.wait > Duration::from_secs(1) && !(open && self.ok_at.elapsed() > STALL * 2) }
 }
 
 fn denied(root: HKEY, sub: PCWSTR) -> bool {
@@ -1177,6 +1186,7 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
         let run = run && !tests::UNPLUGGED.load(Relaxed);
         let chosen = v.mics.iter().find(|d| Some(&d.id) == cfg.mic_id.as_ref()).or_else(|| v.mics.iter().find(|d| d.is_default));
         let want_mic = chosen.filter(|_| run).map(|d| d.id.clone());
+        s.other_mic.store((want_mic.is_some() && cfg.mic_id.is_some() && want_mic != cfg.mic_id) as u32, Relaxed);
         if want_mic.is_some() {
             idle_since = now;
             if audio.is_none() {
@@ -1245,7 +1255,7 @@ fn supervisor(s: &'static Shared, c: Arc<Ctl>) {
             else if blocked || mic_err == Some(E_ACCESSDENIED) { Status::MicBlocked }
             else if v.mics.is_empty() || mic_err == Some(AUDCLNT_E_DEVICE_INVALIDATED) { Status::NoMic }
             else if mic_err == Some(AUDCLNT_E_DEVICE_IN_USE) { Status::MicBusy }
-            else if mic_err.is_some() || out_err { Status::Error }
+            else if mic_err.is_some() || out_err || rm.shaky(mic.is_some()) || ro.shaky(out.is_some()) { Status::Error }
             else if mic.is_none() || out.is_none() { Status::Starting } // reconectando
             else if s.enabled.load(Relaxed) == 0 { Status::Bypass }
             else { Status::Running };

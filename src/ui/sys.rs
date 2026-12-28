@@ -69,6 +69,7 @@ mod imp {
     pub struct Keys([bool; 256]);
     pub enum Pressed { None, Cancel, Key(u32) }
     fn state(vk: usize) -> u16 { unsafe { GetAsyncKeyState(vk as i32) as u16 } }
+    pub fn held(vk: usize) -> bool { state(vk) & 0x8000 != 0 }
     impl Keys {
         /// O que ja estava apertado nao conta.
         pub fn new() -> Self { Self(std::array::from_fn(|vk| state(vk) & 0x8000 != 0)) }
@@ -154,6 +155,24 @@ mod imp {
     /// Rede de seguranca ao fechar: passado o prazo, encerra o processo de qualquer jeito.
     pub fn exit_within(t: std::time::Duration) {
         std::thread::spawn(move || { std::thread::sleep(t); unsafe { let _ = TerminateProcess(GetCurrentProcess(), 0); } });
+    }
+
+    /// Uma linha so: os campos daqui sao de nome, busca e codigo.
+    pub fn paste_text() -> String {
+        unsafe {
+            if OpenClipboard(main_window().map(|h| HWND(h as *mut _))).is_err() { return String::new(); }
+            let s = GetClipboardData(13).ok().and_then(|h| {
+                let g = HGLOBAL(h.0);
+                let p = GlobalLock(g) as *const u16;
+                if p.is_null() { return None; }
+                let v = std::slice::from_raw_parts(p, (GlobalSize(g) / 2).min(4096));
+                let s = String::from_utf16_lossy(v.split(|c| *c == 0).next().unwrap_or(&[]));
+                let _ = GlobalUnlock(g);
+                Some(s)
+            }).unwrap_or_default();
+            let _ = CloseClipboard();
+            s.split(['\r', '\n']).next().unwrap_or("").trim().to_string()
+        }
     }
 
     pub fn copy_text(text: &str) -> bool {
@@ -315,6 +334,8 @@ mod imp {
     pub const RECORDING_PANEL: &str = "mmsys.cpl,,1";
     pub fn open_settings(_: &'static str) {}
     pub fn copy_text(_: &str) -> bool { false }
+    pub fn paste_text() -> String { String::new() }
+    pub fn held(_: usize) -> bool { false }
     pub fn show_text(_: &str, _: &str) -> bool { false }
     pub fn pick_files(_: bool) -> Vec<std::path::PathBuf> { Vec::new() }
     pub struct Keys;

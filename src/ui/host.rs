@@ -101,6 +101,7 @@ impl Open {
         let raw = self.input.take_egui_input(&self.window);
         let app = &mut self.app;
         let out = ctx.run_ui(raw, |ui| app.ui(ui));
+        for c in &out.platform_output.commands { if let egui::OutputCommand::CopyText(t) = c { sys::copy_text(t); } }
         self.input.handle_platform_output(&self.window, out.platform_output);
         let changed = self.raster.paint(ctx, out.shapes, out.textures_delta, out.pixels_per_point, theme::pal(ctx).bg, size);
         for r in &changed { sys::present(self.app.hwnd, &self.raster, Some(*r)); }
@@ -188,6 +189,13 @@ impl ApplicationHandler<Wake> for Host {
                 return;
             }
             _ => {}
+        }
+        // o egui so conhece a propria area de transferencia: antes de colar, entrega a do Windows
+        if let WindowEvent::KeyboardInput { event, .. } = &e {
+            use winit::keyboard::{Key, NamedKey};
+            let v = matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v")) && sys::held(0x11);
+            let ins = matches!(event.logical_key, Key::Named(NamedKey::Insert | NamedKey::Paste));
+            if event.state.is_pressed() && (v || ins) { o.input.set_clipboard_text(sys::paste_text()); }
         }
         let r = o.input.on_window_event(&o.window, &e);
         match e {

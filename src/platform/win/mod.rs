@@ -7,5 +7,5 @@ pub mod update;  // versao nova pelo GitHub
 pub mod tray;    // bandeja, instancia unica, autostart
 pub use apps::{is_browser, list_apps, listeners};
 pub use devices::{cable_info, list_mics, rename_cable};
-pub use tray::{autostart_enabled, ensure_engine, open_url, seek, Ask, run_engine, set_autostart, send, from_args};
+pub use tray::{autostart_enabled, ensure_engine, end_stuck_engine, open_url, seek, Ask, run_engine, set_autostart, send, from_args};
 pub use sounds::{import, peaks, photo};

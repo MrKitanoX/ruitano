@@ -75,7 +75,7 @@ impl State {
         let t = |title, body: &str, note| Text { title, body: body.into(), note };
         match (&self.screen, self.mode) {
             (Screen::Ask, Mode::Install) => {
-                let note = self.ctx.driver.is_empty().then(|| ("Para a voz filtrada chegar aos apps de chamada, você também precisa do VB-CABLE, da VB-Audio. O RUITANO mostra como instalar.".to_string(), true));
+                let note = (self.ctx.driver.is_empty() && self.current.is_none()).then(|| ("Para a voz filtrada chegar aos apps de chamada, você também precisa do VB-CABLE, da VB-Audio. O RUITANO mostra como instalar.".to_string(), true));
                 match &self.current {
                     Some(v) if v == VERSION => t("Reinstalar o RUITANO", "Esta versão já está instalada. Suas configurações continuam as mesmas. Se o RUITANO estiver aberto, ele será fechado.", note),
                     Some(v) => Text { title: "Atualizar o RUITANO", body: format!("A versão {v} dará lugar à {VERSION}. Suas configurações continuam as mesmas. Se o RUITANO estiver aberto, ele será fechado."), note },
@@ -91,7 +91,8 @@ impl State {
                 match &i.driver {
                     Outcome::Ready { reboot: false } => t(title, "Tudo pronto.", Some(("No Discord, WhatsApp ou Meet, escolha \"Nítido Microfone\" como microfone.".into(), false))),
                     Outcome::Ready { reboot: true } => t(title, "Reinicie o computador para o microfone virtual aparecer. Depois, escolha \"Nítido Microfone\" no app de chamada.", None),
-                    Outcome::NotIncluded => t(title, "O aplicativo está no menu Iniciar.", Some(("Se você ainda não tem o VB-CABLE, abra o RUITANO e siga o aviso no topo da janela. Depois, escolha \"CABLE Output\" no app de chamada.".to_string(), true))),
+                    Outcome::NotIncluded if i.updated => t(title, "Suas configurações continuam as mesmas.", None),
+                    Outcome::NotIncluded => t(title, "O aplicativo está no menu Iniciar.", Some(("Abra o RUITANO: ele mostra o que falta e o nome do microfone para escolher no app de chamada.".to_string(), true))),
                     Outcome::NotSigned(e) | Outcome::Failed(e) => t(title, "O aplicativo está no menu Iniciar.", Some((format!("O microfone virtual ainda não está disponível: {e}. {missing}"), true))),
                 }
             }

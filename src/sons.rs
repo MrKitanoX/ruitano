@@ -66,7 +66,7 @@ pub struct Profile { pub id: u32, pub name: String, pub key: u32, pub set: crate
 pub const MAX_PROFILES: usize = 8;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Board { /** tecla de falar (um codigo do Windows, sem Ctrl nem Alt); 0 = nenhuma */ pub talk: u32, pub profiles: Vec<Profile>, pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32>, #[serde(skip)] pub disk: Disk }
+pub struct Board { /** tecla de falar (um codigo do Windows, sem Ctrl nem Alt); 0 = nenhuma */ pub talk: u32, pub profiles: Vec<Profile>, /** o numero de um perfil excluido nao volta: um botao do Stream Deck ainda pode aponta-lo */ pub next_profile: u32, pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32>, #[serde(skip)] pub disk: Disk }
 /// De onde a lista veio. So uma lista lida por inteiro pode dizer que arquivo da pasta esta sobrando.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Disk { /** ainda nao havia lista */ #[default] New, Whole, /** existe, mas outro programa a segurava: nao gravar por cima */ Unread }
@@ -173,7 +173,11 @@ impl Board {
         let low = plain(s.trim());
         self.profiles.iter().find(|p| plain(&p.name) == low).or_else(|| s.trim().parse().ok().and_then(|n| self.profile(n)))
     }
-    pub fn new_profile_id(&self) -> u32 { self.profiles.iter().map(|p| p.id).max().unwrap_or(0) + 1 }
+    pub fn new_profile_id(&mut self) -> u32 {
+        let id = self.profiles.iter().map(|p| p.id + 1).max().unwrap_or(1).max(self.next_profile);
+        self.next_profile = id + 1;
+        id
+    }
     pub fn effect_key(&self, id: &str) -> u32 { self.effect_keys.get(id).copied().unwrap_or(0) }
     /// Quem ja usa a tecla.
     pub fn owner(&self, key: u32) -> Option<String> {
@@ -197,7 +201,7 @@ mod tests {
     }
     #[test]
     fn arquivo_e_busca() {
-        let b = Board { talk: 0x56, profiles: vec![Profile { id: 1, name: "Reunião".into(), key: 0x7A, ..Default::default() }], disk: Disk::Whole, next_id: 2, keys: [0x2_0070, 0, 0, 0], effect_keys: [("robo".to_string(), 0x7E)].into(), pads: vec![Pad { id: 7, name: "Buzina".into(), file: "som-7.mp3".into(), volume: 9., key: 0x7C, ..Default::default() }, Pad { id: 8, file: "..\\fora.mp3".into(), ..Default::default() }] };
+        let b = Board { next_profile: 2, talk: 0x56, profiles: vec![Profile { id: 1, name: "Reunião".into(), key: 0x7A, ..Default::default() }], disk: Disk::Whole, next_id: 2, keys: [0x2_0070, 0, 0, 0], effect_keys: [("robo".to_string(), 0x7E)].into(), pads: vec![Pad { id: 7, name: "Buzina".into(), file: "som-7.mp3".into(), volume: 9., key: 0x7C, ..Default::default() }, Pad { id: 8, file: "..\\fora.mp3".into(), ..Default::default() }] };
         std::fs::create_dir_all(dir()).unwrap();
         b.save().unwrap();
         let r = Board::load();
@@ -210,11 +214,11 @@ mod tests {
     #[test]
     fn perfis_por_nome_e_numero() {
         let p = |id, name: &str| Profile { id, name: name.into(), key: id, ..Default::default() };
-        let b = Board { profiles: vec![p(3, "Reunião"), p(5, "Jogo")], talk: 0x56, ..Default::default() };
+        let mut b = Board { profiles: vec![p(3, "Reunião"), p(5, "Jogo")], talk: 0x56, ..Default::default() };
         assert_eq!(["reuniao", "JOGO ", "5", "9", ""].map(|s| b.find_profile(s).map(|p| p.id)), [Some(3), Some(5), Some(5), None, None]);
         assert_eq!((b.new_profile_id(), b.owner(5).as_deref(), b.owner(0x56).as_deref()), (6, Some("Jogo"), Some("Tecla para falar")));
         let j = b.clone().join(Board { profiles: vec![p(3, "Novo")], ..Default::default() });
-        assert_eq!((j.profiles.iter().map(|p| p.id).collect::<Vec<_>>(), j.talk), (vec![3, 5, 6], 0x56));
+        assert_eq!((j.profiles.iter().map(|p| p.id).collect::<Vec<_>>(), j.talk), (vec![3, 5, 7], 0x56), "o 6 ja foi de alguem");
         assert_eq!(serde_json::from_str::<Board>(r#"{"next_id":2,"keys":[1,2,3,4]}"#).unwrap().talk, 0, "lista antiga");
     }
     #[test]

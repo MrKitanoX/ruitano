@@ -30,7 +30,7 @@ impl Fake {
         let _ = std::fs::create_dir_all(crate::sons::dir());
         let _ = std::fs::write(crate::sons::dir().join("foto-1.rgba"), px);
         let names = [("Buzina", 2.4, 0x7C), ("Risada de fundo", 5.0, 0x2_0070), ("Por do sol, música inteira", 184.0, 0), ("Aplausos", 7.0, 0), ("Tambores", 3.0, 0)];
-        Board { talk: 0, profiles: vec![], disk: Default::default(), next_id: 9, keys: [0x7D, 0, 0x3_0045, 0], effect_keys: [("robo".to_string(), 0x7E), ("monstro".to_string(), 0x7F)].into(), pads: names.into_iter().enumerate().map(|(i, n)| Pad { fav: i == 3, id: i as u32 + 1, name: n.0.into(), secs: n.1, key: n.2, file: "x.wav".into(), start: if i == 2 { 42.0 } else { 0.0 }, end: if i == 2 { 95.0 } else { 0.0 }, photo: (i == 2).then(|| "foto-1.rgba".into()), ..Default::default() }).collect() }
+        Board { next_profile: 0, talk: 0, profiles: vec![], disk: Default::default(), next_id: 9, keys: [0x7D, 0, 0x3_0045, 0], effect_keys: [("robo".to_string(), 0x7E), ("monstro".to_string(), 0x7F)].into(), pads: names.into_iter().enumerate().map(|(i, n)| Pad { fav: i == 3, id: i as u32 + 1, name: n.0.into(), secs: n.1, key: n.2, file: "x.wav".into(), start: if i == 2 { 42.0 } else { 0.0 }, end: if i == 2 { 95.0 } else { 0.0 }, photo: (i == 2).then(|| "foto-1.rgba".into()), ..Default::default() }).collect() }
     }
     pub fn lists(&self) -> Lists {
         let mics = if self.is("nomic") { vec![] } else { vec![

@@ -12,6 +12,8 @@ if ($Versao -notmatch '^\d+\.\d+\.\d+$') { throw 'A versao precisa ser como 0.5.
 $toml = @('Cargo.toml', 'installer\Cargo.toml') | ForEach-Object { Join-Path (Get-Location) $_ }
 $atual = [regex]::Match([IO.File]::ReadAllText($toml[0]), '(?m)^version = "([\d.]+)"').Groups[1].Value
 if ([version]$Versao -lt [version]$atual) { throw "A versao $Versao e menor que a atual, $atual." }
+$ramo = git branch --show-current
+if ($ramo -ne 'main') { throw "Voce esta no ramo '$ramo'. Junte as mudancas no main antes de publicar." }
 Invoke-Step 'Conta do GitHub' { gh auth status }
 Invoke-Step 'Versoes ja publicadas' { $script:tags = gh release list --limit 1000 --json tagName -q '.[].tagName' }
 if ($tags -contains "v$Versao") { throw "A versao $Versao ja foi publicada." }
@@ -26,8 +28,9 @@ Invoke-Step 'Arquivos que mudaram' { git add -A; git status --short }
 git diff --cached --quiet
 if ($LASTEXITCODE -ne 0) { Invoke-Step 'Guardar' { git commit -q -m "RUITANO $Versao" } }
 Invoke-Step 'Enviar o codigo' { git push -q origin main }
+$ponto = git rev-parse HEAD
 $arq = New-TemporaryFile
 [IO.File]::WriteAllText($arq, $Notas)
-Invoke-Step 'Publicar a versao' { gh release create "v$Versao" 'target\release\Ruitano.exe' 'installer\target\release\Ruitano-Setup.exe' --target main --title "RUITANO $Versao" --notes-file $arq }
+Invoke-Step 'Publicar a versao' { gh release create "v$Versao" 'target\release\Ruitano.exe' 'installer\target\release\Ruitano-Setup.exe' --target $ponto --title "RUITANO $Versao" --notes-file $arq }
 Remove-Item $arq
 Write-Host "Pronto: a versao $Versao esta no ar." -ForegroundColor Green

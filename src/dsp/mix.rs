@@ -94,7 +94,7 @@ impl Clear {
 /// enquanto couber. Junto, as silabas fracas sobem mais que as fortes e a voz ganha clareza (`Clear`).
 /// Uma etapa lenta segura as silabas fortes antes do limitador: ele, rapido, sozinho mexeria no ganho a cada ciclo
 /// da voz (aspereza). Ela nunca desce abaixo do volume original. Nas pausas o aumento sai, e o ruido nao sobe junto.
-struct Volume { gain: f32, ease: f32, hold: u32, ease_to: f32, step: f32, level: Level, open: f32, wait: u32, /** energia (dB) que sobe na hora e desce em ~60 ms: nao acompanha cada ciclo da voz */ env: f32 }
+struct Volume { /** ruido de fundo do volume automatico (dBFS): desce logo, sobe 2 dB por segundo */ floor: f32, gain: f32, ease: f32, hold: u32, ease_to: f32, step: f32, level: Level, open: f32, wait: u32, /** energia (dB) que sobe na hora e desce em ~60 ms: nao acompanha cada ciclo da voz */ env: f32 }
 /// Onde a fala media (dBFS) fica com o controle no fim.
 const LOUD: f32 = -14.;
 /// Volume automatico: a altura em que a fala fica (dBFS), e o maximo que uma voz forte desce (dB).
@@ -114,7 +114,7 @@ const EASE_REL: f32 = 1. / (0.6 * 48_000.);
 /// Quanto do controle esta em uso acima de 1: 0 em 100%, 1 no maximo.
 fn reach(asked: f32) -> f32 { (asked.max(1.).ln() / crate::config::VOICE_MAX.ln()).min(1.) }
 impl Volume {
-    fn new() -> Self { Self { gain: 1., ease: 1., hold: 0, ease_to: 1., step: 0., level: Level::new(), open: 1., wait: 0, env: -100. } }
+    fn new() -> Self { Self { floor: -52., gain: 1., ease: 1., hold: 0, ease_to: 1., step: 0., level: Level::new(), open: 1., wait: 0, env: -100. } }
     /// Ganho deste quadro.
     fn plan(&mut self, x: &[f32; HOP], asked: f32) -> f32 {
         let e = level_db(x);
@@ -147,12 +147,15 @@ impl Volume {
         x * self.gain * self.ease
     }
     /// Volume automatico: leva a fala ate `STEADY`, para cima ou para baixo. Silencio puro (mudo, tecla solta) nao
-    /// muda o que ja se sabe da voz: sem isto a volta viria alta demais.
+    /// muda o que ja se sabe da voz: sem isto a volta viria alta demais. O ruido da pausa tambem nao: com o filtro
+    /// desligado ele passaria por voz baixa e subiria ate a altura dela.
     fn steady(&mut self, x: &[f32; HOP]) -> f32 {
         let e = level_db(x);
-        let l = if e > -75. { self.level.feed(e) } else { self.level.now() };
+        self.floor = if e < self.floor { self.floor + (e.max(-75.) - self.floor) * 0.3 } else { (self.floor + 0.02).min(e) }.max(-75.);
+        let talks = e > self.floor + 9.;
+        let l = if talks { self.level.feed(e) } else { self.level.now() };
         self.env = if e > self.env { e } else { self.env + (e - self.env) * 0.15 };
-        let want = ((e - l + 38.) / 8.).clamp(0., 1.);
+        let want = if talks { ((e - l + 38.) / 8.).clamp(0., 1.) } else { 0. };
         if want >= self.open { self.open = want; self.wait = 30; } else if self.wait > 0 { self.wait -= 1; } else { self.open = (self.open - 0.025).max(want); }
         let db = (STEADY - l).clamp(DOWN, (MOST - 2. * (FAINT - l).max(0.)).max(0.));
         10f32.powf(if db > 0. { db * self.open } else { db } / 20.)
@@ -587,6 +590,17 @@ mod tests {
             let z = run(&mut m, &hiss);
             assert!(level_db(&z[96_000..]) < level_db(&hiss[96_000..]) + 1.);
         }
+        // ventilador com o filtro desligado, 20 dB abaixo da voz: antes ele subia aos poucos ate a altura dela
+        let fan = |n: usize| -> Vec<f32> { let mut r = Rng(9); (0..n).map(|_| r.next() * 0.0097).collect() };
+        let mut m = Mixer::new();
+        m.auto = true;
+        let ruido = level_db(&fan(48_000));
+        let mix: Vec<f32> = fala(0.05, 48_000 * 6).iter().zip(fan(48_000 * 6)).map(|(a, b)| a + b).collect();
+        let voz = nivel(&run(&mut m, &mix)[96_000..]);
+        let z = run(&mut m, &fan(48_000 * 15));
+        let (cedo, tarde) = (level_db(&z[48_000..96_000]), level_db(&z[48_000 * 14..]));
+        println!("com ventilador: voz {voz:.1}; ruido entrou {ruido:.1}, saiu {cedo:.1} e, 15 s depois, {tarde:.1}");
+        assert!((voz - STEADY).abs() < 5. && cedo < ruido + 1.5 && tarde < ruido + 1.5);
         let (lo, hi) = out.iter().fold((0f32, -99f32), |(a, b), v| (a.min(*v), b.max(*v)));
         assert!(hi - lo < 4., "{out:?}");
         assert!(out.iter().all(|v| (*v - STEADY).abs() < 5.), "{out:?}");

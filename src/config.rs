@@ -60,7 +60,18 @@ macro_rules! settings { ($($f:ident: $t:ty),* $(,)?) => {
     impl Default for Settings { fn default() -> Self { Config::default().settings() } }
     impl Config {
         pub fn settings(&self) -> Settings { Settings { $($f: self.$f.clone()),* } }
-        pub fn wear(&mut self, s: &Settings) { $(self.$f = s.$f.clone();)* self.tidy(); }
+        /// Um perfil que nao usa a voz montada deixa a que a pessoa montou como esta: ela so existe aqui.
+        pub fn wear(&mut self, s: &Settings) {
+            let mine = self.my_voice;
+            $(self.$f = s.$f.clone();)*
+            if !s.own_voice() { self.my_voice = mine; }
+            self.tidy();
+        }
+    }
+    impl Settings {
+        fn own_voice(&self) -> bool { self.effect == "minha" }
+        /// Soam iguais? A voz montada so conta em quem a usa.
+        pub fn same(&self, o: &Self) -> bool { *self == Self { my_voice: if self.own_voice() { o.my_voice } else { self.my_voice }, ..o.clone() } }
     }
 } }
 settings! { voice_volume: f32, auto_volume: bool, push_talk: bool, my_voice: [f32; 5], enabled: bool, tone: String, tone_low: f32, tone_clear: f32, tone_air: f32, intensity: f32, echo_cancel: bool,
@@ -90,6 +101,8 @@ impl Config {
         base.join("Nitido").join("config.json")
     }
     pub fn load() -> Self { Self::from_map(read(&Self::path())) }
+    /// Ha escolhas gravadas, mas nem elas nem a copia puderam ser lidas: o que `load` devolve e so o padrao.
+    pub fn lost() -> bool { let p = Self::path(); !matches!(peek(&p), Read::New | Read::Whole(_)) && !matches!(peek(&copy_of(&p)), Read::Whole(_)) }
     /// Um campo estragado (ou de tipo trocado por outra versao) volta ao padrao sozinho, sem levar os outros.
     fn from_map(m: Map<String, Value>) -> Self {
         let mut good = defaults();
@@ -120,10 +133,31 @@ impl Config {
         #[derive(Serialize)]
         struct File<'a> { #[serde(flatten)] c: &'a Config, #[serde(flatten)] extra: Map<String, Value> }
         let known = defaults();
-        let mut extra = read(p);
+        let mut extra = match peek(p) {
+            Read::Whole(m) => m,
+            // presa por outro programa: quem chamou tenta de novo, em vez de perder campos que nao vimos
+            Read::Held(e) => return Err(e),
+            Read::New => Map::new(),
+            Read::Broken => {
+                let bad = p.with_extension("ruim");
+                if !bad.exists() { let _ = std::fs::copy(p, bad); }
+                read(p)
+            }
+        };
         extra.retain(|k, _| !known.contains_key(k));
         let data = serde_json::to_vec_pretty(&File { c: self, extra })?;
-        write_file(p, &data)
+        write_file(p, &data)?;
+        let _ = write_file(&copy_of(p), &data);
+        Ok(())
+    }
+}
+enum Read { New, Whole(Map<String, Value>), /** existe e nao abriu */ Held(std::io::Error), /** abriu, mas nao da para entender */ Broken }
+fn copy_of(p: &Path) -> PathBuf { p.with_extension("bak") }
+fn peek(p: &Path) -> Read {
+    match retry(|| std::fs::read(p)) {
+        Ok(b) => serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_or(Read::Broken, Read::Whole),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::New,
+        Err(e) => Read::Held(e),
     }
 }
 /// Troca o arquivo por inteiro: quem le ve o antigo ou o novo, nunca a metade.
@@ -136,9 +170,9 @@ pub(crate) fn write_file(p: &Path, data: &[u8]) -> std::io::Result<()> {
         std::fs::rename(&tmp, p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { std::io::Error::other(e) } else { e })
     })
 }
+/// O que esta gravado; se nao der para ler, a copia da ultima gravacao.
 fn read(p: &Path) -> Map<String, Value> {
-    let b = retry(|| std::fs::read(p)).unwrap_or_default();
-    serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).unwrap_or_default()
+    match peek(p) { Read::Whole(m) => m, _ => match peek(&copy_of(p)) { Read::Whole(m) => m, _ => Map::new() } }
 }
 /// Janela e bandeja usam o mesmo temporario: so um por vez, para nunca misturar dois textos. Vai ate o
 /// disco antes da troca de nome; senao uma queda de energia deixaria o arquivo cheio de zeros.
@@ -172,10 +206,16 @@ mod tests {
         let lido: Settings = serde_json::from_str(&serde_json::to_string(&jogo).unwrap()).unwrap();
         assert_eq!(lido, jogo, "gravar e ler nao muda nada: e assim que a janela sabe qual esta em uso");
         let mut c = Config { mic_id: Some("b".into()), autostart: true, app_exe: Some("x.exe".into()), tone: "clara".into(), ..Default::default() };
+        c.my_voice = [1., 2., 0., 0., 0.];
         c.wear(&lido);
-        assert_eq!(c.settings(), jogo);
+        assert!(c.settings().same(&jogo) && jogo.same(&c.settings()));
+        assert_eq!(c.my_voice, [1., 2., 0., 0., 0.], "um perfil sem a voz montada nao a apaga");
+        let montada = Settings { effect: "minha".into(), ..jogo.clone() };
+        assert!(!montada.same(&Settings { my_voice: [0.; 5], ..montada.clone() }));
+        c.wear(&montada);
+        assert_eq!(c.my_voice, jogo.my_voice);
         assert_eq!((c.mic_id.as_deref(), c.autostart, c.app_exe.as_deref()), (Some("b"), true, Some("x.exe")));
-        c.wear(&Settings { intensity: 9., my_voice: [99., -99., 2., -1., 0.5], ..jogo });
+        c.wear(&Settings { intensity: 9., my_voice: [99., -99., 2., -1., 0.5], ..montada });
         assert_eq!((c.intensity, c.my_voice), (1., [12., -10., 1., 0., 0.5]));
     }
     #[test]
@@ -192,6 +232,20 @@ mod tests {
         Config { enabled: false, ..c.clone() }.save_to(&p).unwrap();
         let m = read(&p);
         assert_eq!((m["equalizador"]["graves"].as_i64(), m["versao"].as_i64(), m["enabled"].as_bool()), (Some(2), Some(9), Some(false)));
+        // estragou depois: vale a copia, e gravar por cima guarda o estragado e nao perde nada
+        std::fs::write(&p, "{\"inten").unwrap();
+        assert_eq!(Config::from_map(read(&p)), Config { enabled: false, ..c.clone() });
+        Config { enabled: false, echo_cancel: true, ..c.clone() }.save_to(&p).unwrap();
+        assert_eq!((read(&p)["versao"].as_i64(), std::fs::read(p.with_extension("ruim")).unwrap()), (Some(9), b"{\"inten".to_vec()));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+            assert!(Config::from_map(read(&p)).echo_cancel, "presa: vale a copia");
+            assert!(c.save_to(&p).is_err());
+            drop(hold);
+            assert!(Config::from_map(read(&p)).echo_cancel);
+        }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
     #[test]

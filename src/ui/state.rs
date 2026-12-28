@@ -25,7 +25,7 @@ pub struct Lists {
     pub apps_ready: bool,
     pub autostart: bool,
 }
-pub enum Cmd { Refresh, EnsureEngine, Autostart(bool), RenameCable(bool), Quit }
+pub enum Cmd { Refresh, EnsureEngine, /** travou: encerra e abre outro */ Revive, Autostart(bool), RenameCable(bool), Quit }
 
 pub struct Live {
     /// (entrada, saida) de 0 a 255, da mais velha para a mais nova
@@ -218,6 +218,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
             Ok(Cmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
             // quit = o usuario pediu para sair pela bandeja: nao ressuscitar o motor
             Ok(Cmd::EnsureEngine) if fake.is_none() && sh.quit.load(Relaxed) == 0 => platform::ensure_engine(),
+            Ok(Cmd::Revive) if fake.is_none() && sh.quit.load(Relaxed) == 0 => { platform::end_stuck_engine(); platform::ensure_engine(); }
             Ok(Cmd::Autostart(on)) if fake.is_none() => platform::set_autostart(on),
             Ok(Cmd::RenameCable(on)) if fake.is_none() => l.rename_failed.store(!platform::rename_cable(on), Relaxed),
             Err(_) if !l.visible.load(Relaxed) => continue,
@@ -230,6 +231,7 @@ fn worker(l: Arc<Live>, ctx: Context, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<
         while let Ok(c) = rx.try_recv() { if !matches!(c, Cmd::Refresh) { later.push(c); } }
         for c in later {
             match c {
+                Cmd::Revive if fake.is_none() && sh.quit.load(Relaxed) == 0 => { platform::end_stuck_engine(); platform::ensure_engine(); }
                 Cmd::Quit => return,
                 Cmd::Autostart(on) if fake.is_none() => platform::set_autostart(on),
                 Cmd::RenameCable(on) if fake.is_none() => l.rename_failed.store(!platform::rename_cable(on), Relaxed),
@@ -265,6 +267,8 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
     let (mut ensured, mut zero_since) = (Instant::now(), Instant::now());
     let (mut vis, mut round, mut calm) = (true, 0u32, 0u32);
     let (mut clips, mut heat, mut clip_at) = (sh.clipped.load(Relaxed), 0f32, None::<Instant>);
+    // tempo sem quadros contado volta a volta: uma suspensao do PC conta como uma volta so
+    let (mut stuck, mut last) = (Duration::ZERO, Instant::now());
     loop {
         let h = l.hwnd.load(Relaxed);
         // coberta ou nao: basta ver algumas vezes por segundo
@@ -286,10 +290,15 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
         // o motor conta quadros mesmo sem mic ou sem microfone virtual: parou de contar = parou
         let quieto = Instant::now().saturating_duration_since(beat_at);
         let still = quieto > Duration::from_millis(2500);
+        stuck = if still { stuck + last.elapsed().min(Duration::from_secs(1)) } else { Duration::ZERO };
+        last = Instant::now();
+        if stuck > Duration::from_secs(12) { stuck = Duration::ZERO; ensured = last; let _ = cmd.send(Cmd::Revive); }
         // tenta religar sozinho; so incomoda o usuario se nao adiantar
         if still && ensured.elapsed() > Duration::from_secs(5) { ensured = Instant::now(); let _ = cmd.send(Cmd::EnsureEngine); }
         l.still.store(still, Relaxed);
         l.stopped.store(quieto > Duration::from_secs(8), Relaxed);
+        let c = sh.clipped.load(Relaxed);
+        let hits = c.wrapping_sub(std::mem::replace(&mut clips, c));
         if !vis { zero_since = Instant::now(); continue; }
 
         // sem microfone virtual o motor ainda mede o mic enquanto a janela esta aberta
@@ -298,10 +307,8 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
         let captures = matches!(Status::from_u32(sh.status.load(Relaxed)), Status::Running | Status::Bypass | Status::NoCable);
         if still || !captures || mic != 0.0 { zero_since = Instant::now(); }
         l.mute.store(zero_since.elapsed() > Duration::from_secs(5), Relaxed);
-        // um toque no microfone nao conta: precisa bater no topo varias vezes em cerca de um segundo
-        let c = sh.clipped.load(Relaxed);
-        heat = heat * 0.96 + c.wrapping_sub(clips).min(10) as f32;
-        clips = c;
+        // um toque no microfone nao conta: precisa bater no topo em varias leituras dentro de cerca de um segundo
+        heat = heat * 0.96 + hits.min(1) as f32;
         if heat >= 4.0 { clip_at = Some(Instant::now()); }
         l.clip.store(clip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(4)), Relaxed);
         let moved = {
@@ -323,7 +330,7 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
         let state = [sh.status.load(Relaxed), sh.app_state.load(Relaxed), sh.enabled.load(Relaxed), sh.echo.load(Relaxed), sh.app_on.load(Relaxed),
             sh.config_gen.load(Relaxed), l.cpu.load(Relaxed), l.stopped.load(Relaxed) as u32, l.mute.load(Relaxed) as u32,
             still as u32, test, if (1..=3).contains(&test) { (getf(&sh.test_progress) * 120.0) as u32 } else { 0 },
-            l.clip.load(Relaxed) as u32, sh.talking.load(Relaxed), sh.talk_key.load(Relaxed),
+            l.clip.load(Relaxed) as u32 | sh.other_mic.load(Relaxed) << 1, sh.talking.load(Relaxed), sh.talk_key.load(Relaxed),
             sh.muted.load(Relaxed), sh.effect.load(Relaxed), sh.listen.load(Relaxed), sh.listen_state.load(Relaxed),
             sh.keys_bad.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),
             sh.playing.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),

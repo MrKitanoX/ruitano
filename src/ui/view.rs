@@ -266,6 +266,10 @@ impl App {
                 v.push(Notice { title: "O som do PC está indo para o microfone virtual", body: "Você pode ficar sem ouvir o PC ou a call. No Windows, escolha seu fone ou caixa de som como saída padrão e de comunicações.".into(), button: "Escolher saída", act: Act::Sound });
             }
         }
+        if self.m.sh.other_mic.load(Relaxed) != 0 && !(stopped || blocked || nomic) {
+            let now = lists.mics.iter().find(|m| m.is_default).map_or("o padrão do Windows".to_string(), |m| format!("“{}”", m.name));
+            v.push(Notice { title: "O microfone que você escolheu sumiu", body: format!("Enquanto isso, a call ouve você por {now}. Quando o seu voltar, o RUITANO troca sozinho."), button: "Ver entradas de som", act: Act::Sound });
+        }
         // Quem usa o microfone direto nao passa pelo filtro, nem pelo mudo daqui.
         let raw: Vec<&str> = lists.ears.iter().filter(|l| !l.clean).map(|l| l.title.as_str()).collect();
         if let Some(c) = lists.cable.as_ref().filter(|c| c.installed && !raw.is_empty()) {

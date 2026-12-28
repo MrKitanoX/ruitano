@@ -32,6 +32,7 @@ pub fn set_autostart(_on: bool) {}
 pub fn open_url(_url: &str) {}
 /// Inicia o motor se nao estiver rodando.
 pub fn ensure_engine() {}
+pub fn end_stuck_engine() {}
 pub fn run_engine(_hidden: bool) { crate::ui::run() }
 pub fn is_browser(exe: &str) -> bool { exe.eq_ignore_ascii_case("chrome.exe") }
 pub fn autostart_enabled() -> bool { false }

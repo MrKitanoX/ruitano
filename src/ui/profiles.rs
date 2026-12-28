@@ -17,7 +17,7 @@ fn summary(s: &Settings) -> String {
 }
 
 impl App {
-    fn current(&self) -> Option<&Profile> { let now = self.m.cfg.settings(); self.m.board.profiles.iter().find(|p| p.set == now) }
+    fn current(&self) -> Option<&Profile> { let now = self.m.cfg.settings(); self.m.board.profiles.iter().find(|p| p.set.same(&now)) }
     /// Linha na aba Voz que leva aos perfis.
     pub(super) fn profiles_row(&mut self, ui: &mut Ui, p: &Pal) {
         let w = ui.available_width();
@@ -55,7 +55,7 @@ impl App {
     }
     fn profile_card(&mut self, ui: &mut Ui, p: &Pal, id: u32, now: &Settings) {
         let Some(i) = self.m.board.profiles.iter().position(|x| x.id == id) else { return };
-        let on = self.m.board.profiles[i].set == *now;
+        let on = self.m.board.profiles[i].set.same(now);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
         let bw = 84.0;
         let f = Rect::from_min_max(pos2(r.left() + PAD, r.top()), pos2(r.right() - PAD - bw - 8.0, r.bottom()));

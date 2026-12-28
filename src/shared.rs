@@ -63,6 +63,8 @@ pub struct Shared {
     pub talking: AtomicU32,
     /// motor -> UI: ++ a cada quadro em que a voz bateu no maximo do microfone
     pub clipped: AtomicU32,
+    /// motor -> UI: o microfone escolhido sumiu e o padrao do Windows esta no lugar dele
+    pub other_mic: AtomicU32,
 }
 /// A lista de teclas nao pode ser lida ainda: com apertar para falar ligado, o microfone espera fechado.
 pub const NO_KEY: u32 = u32::MAX;

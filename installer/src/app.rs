@@ -78,6 +78,14 @@ pub fn close(shared: &str, exe: &Path, wait: Duration) -> Result<bool> {
     Ok(was || s.is_some())
 }
 
+/// O VB-CABLE continua no PC depois de o RUITANO sair: volta ao nome dele. Só este programa sabe trocar.
+pub fn restore_cable_name(exe: &Path) {
+    let Ok(mut c) = std::process::Command::new(exe).arg("--nome-original").spawn() else { return };
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end { if !matches!(c.try_wait(), Ok(None)) { return } std::thread::sleep(Duration::from_millis(50)); }
+    let _ = c.kill();
+}
+
 /// Abre pelo Explorer, para o RUITANO não herdar os privilégios de administrador do instalador.
 pub fn launch(exe: &Path) {
     let explorer = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("explorer.exe");

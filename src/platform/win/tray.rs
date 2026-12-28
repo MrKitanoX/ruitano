@@ -133,6 +133,22 @@ pub fn ensure_engine() {
     let _ = spawn_self("--hidden");
 }
 
+/// O motor está aberto mas travado: encerra à força, para `ensure_engine` abrir outro. O mudo continua valendo.
+pub fn end_stuck_engine() {
+    unsafe {
+        let Ok(h) = FindWindowW(&class_name(), None) else { return };
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let me = std::env::current_exe().ok();
+        // Só se for mesmo este programa.
+        if pid == 0 || pid == std::process::id() || image_path(pid).map(std::path::PathBuf::from) != me { return; }
+        if let Ok(p) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid).map(OwnedHandle) {
+            let _ = TerminateProcess(p.0, 1);
+            WaitForSingleObject(p.0, 3000);
+        }
+    }
+}
+
 /// Abre no navegador padrão. Só https, para nunca executar outra coisa por engano.
 pub fn open_url(u: &str) {
     let ok = u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) && u.len() > 8
@@ -278,6 +294,7 @@ fn tip_text(s: &Shared) -> &'static str {
         _ if s.enabled.load(Relaxed) == 0 => "RUITANO: filtro desligado",
         Status::Bypass => "RUITANO: filtro desligado",
         Status::Starting => "RUITANO: iniciando…",
+        _ if s.other_mic.load(Relaxed) != 0 => "RUITANO: usando outro microfone",
         Status::Running => "RUITANO: filtro ligado",
     }
 }
@@ -381,7 +398,7 @@ impl Tray {
                 let b = self.board.borrow();
                 if !b.profiles.is_empty() { if let Ok(sub) = CreatePopupMenu() {
                     let now = Config::load().settings();
-                    for p in &b.profiles { let _ = AppendMenuW(sub, MF_STRING | check(p.set == now), CMD_PROFILE + p.id as usize, &HSTRING::from(p.name.replace('&', "&&"))); }
+                    for p in &b.profiles { let _ = AppendMenuW(sub, MF_STRING | check(p.set.same(&now)), CMD_PROFILE + p.id as usize, &HSTRING::from(p.name.replace('&', "&&"))); }
                     let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Perfis"));
                 } }
                 drop(b);
@@ -411,6 +428,15 @@ impl Tray {
             for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.profiles.iter().map(|p| (p.key, Ask::Profile, p.id))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
                 let ok = self.take_key(keys.len(), k);
                 keys.push(Key { ask, n, code: k, ok });
+            }
+            // No jogo, Shift (correr) e Ctrl (agachar) ficam apertados: a tecla sozinha vale com eles também, menos
+            // onde a combinação já é de alguém. Ctrl+F4 fecha abas e fica de fora.
+            for k in keys.clone().into_iter().filter(|k| k.ok && k.code >> 16 == 0) {
+                for m in [4, 2, 6] {
+                    let code = m << 16 | k.code;
+                    if (k.code == 0x73 && m & 2 != 0) || keys.iter().any(|o| o.code == code) { continue }
+                    if self.take_key(keys.len(), code) { keys.push(Key { code, ..k }); }
+                }
             }
         }
         self.s.set_keys_bad(keys.iter().filter(|k| !k.ok).map(|k| k.code));
@@ -444,7 +470,13 @@ impl Tray {
             }),
             Ask::Profile => {
                 let set = self.board.borrow().profile(n).map(|p| p.set.clone());
-                if let Some(set) = set { self.save(|c| { c.wear(&set); self.s.apply(c); }); self.update_tip(); }
+                if let Some(set) = set {
+                    let was = self.s.push_talk.load(Relaxed) != 0;
+                    self.save(|c| { c.wear(&set); self.s.apply(c); });
+                    // O perfil abriu ou fechou o microfone: o mesmo bipe da tecla de mudo avisa.
+                    if set.push_talk != was && self.s.muted.load(Relaxed) == 0 { self.sound(Sound::Beep(was)); }
+                    self.update_tip();
+                }
             }
             // tem dois números: atendido na mensagem
             Ask::Seek => {}
@@ -632,10 +664,11 @@ pub fn run_engine(hidden: bool) {
     s.quit.store(0, Release);
     super::update::clean();
     s.status.store(Status::Starting as u32, Relaxed);
-    if !back { s.muted.store(0, Relaxed); }
+    // Sem saber as escolhas (apertar para falar, por exemplo), o microfone começa fechado e o ícone mostra.
+    if Config::lost() { s.muted.store(1, Relaxed); } else if !back { s.muted.store(0, Relaxed); }
     repair_autostart();
     let mut cfg = Config::load();
-    if cfg.autostart != autostart_enabled() { cfg.autostart = !cfg.autostart; let _ = cfg.save(); }
+    if cfg.autostart != autostart_enabled() { cfg.autostart = !cfg.autostart; if !Config::lost() { let _ = cfg.save(); } }
     s.apply(&cfg);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

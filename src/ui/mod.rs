@@ -24,6 +24,8 @@ struct App {
     m: Model,
     height: f32,
     want: f32,
+    /// altura util do monitor onde a janela esta, em pixels
+    room: i32,
     tries: u8,
     asked: Option<std::time::Instant>,
     /// tamanho pedido neste quadro, em pontos; quem tem a janela aplica
@@ -68,7 +70,7 @@ impl App {
         let real = fake.is_none();
         let mut pads = pads::Pads::default();
         if fake.is_some() { pads.open(std::env::var("NITIDO_EDIT").ok().and_then(|n| n.parse().ok())); }
-        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice };
+        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice };
         if real && a.m.cfg.check_updates { a.update.check(ctx, true); }
         a
     }
@@ -102,7 +104,9 @@ impl App {
     fn fit(&mut self, ctx: &egui::Context, hwnd: isize, h: f32) {
         if hwnd == 0 { return; }
         let now = ctx.content_rect().height();
-        if h != self.height { self.height = h; self.tries = 6; }
+        // foi para um monitor menor, ou a barra de tarefas mudou de lugar
+        let room = sys::work_area(hwnd).map_or(0, |(w, _)| w[3] - w[1]);
+        if h != self.height || room != self.room { (self.height, self.room, self.tries) = (h, room, 6); }
         else if (now - self.want).abs() < 1.5 { self.tries = 5; return; }
         // arrastar a janela na hora do ajuste faz o Windows ignorar o pedido: repete algumas vezes
         if self.tries == 0 { return; }

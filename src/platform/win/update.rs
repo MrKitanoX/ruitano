@@ -105,6 +105,9 @@ fn with_setup(r: &Release, progress: &dyn Fn(f32)) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let f = dir.join(SETUP);
     download(&r.setup, &f, progress)?;
+    // Daqui até o instalador terminar ninguém troca nem apaga o arquivo: o que foi conferido é o que abre.
+    let _keep = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1 /* só leitura */).open(&f).map_err(|e| e.to_string())?;
+    if !genuine(&f, &r.setup) { return Err("O arquivo baixado mudou antes de abrir. Nada foi trocado.".into()) }
     // O instalador pede para o RUITANO fechar, troca e abre de novo. Se falhar, volta tudo como estava.
     let file = HSTRING::from(f.as_path());
     let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC, lpVerb: w!("runas"), lpFile: PCWSTR(file.as_ptr()), lpParameters: w!("--silencioso --abrir"), nShow: 1, ..Default::default() };
@@ -127,6 +130,10 @@ pub fn wait_old() {
 /// Apaga o que sobrou da última troca.
 pub fn clean() {
     if let Ok(exe) = std::env::current_exe() { for t in [".antigo", ".novo"] { let _ = std::fs::remove_file(beside(&exe, t)); } }
+    // As pastas de `with_setup`: só o instalador sai, e a pasta só se ficou vazia.
+    for d in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("ruitano-")) {
+        if std::fs::remove_file(d.path().join(SETUP)).is_ok() { let _ = std::fs::remove_dir(d.path()); }
+    }
 }
 
 #[cfg(test)]
