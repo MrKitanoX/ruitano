@@ -6,7 +6,7 @@ O RUITANO não coleta dados sobre você. Não há conta, anúncio nem estatísti
 A voz é tratada na memória do seu computador e vai para o microfone virtual, de onde o aplicativo de chamada a pega. Ela não é gravada nem enviada a lugar nenhum pelo RUITANO.
 
 - **Testar minha voz** guarda alguns segundos na memória, só enquanto você ouve. Nada vai para o disco.
-- **Gravar**, na aba Transmitir, é a exceção: o som que você manda gravar vira um arquivo no seu computador, como os outros sons da sua lista. Excluir o som apaga o arquivo.
+- **Gravar**, na aba Transmitir, é a exceção: o som que você manda gravar vira um arquivo no seu computador, como os outros sons da sua lista. Se você excluir o som, o arquivo é apagado na próxima vez que a janela do RUITANO abrir.
 
 ## O que fica no seu computador
 Na pasta `%APPDATA%\Nitido`: seus ajustes, perfis, vozes, sons e fotos dos sons. A cópia de segurança só existe se você a criar, no lugar que escolher.
