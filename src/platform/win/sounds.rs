@@ -163,6 +163,52 @@ fn ogg(path: &Path, mut f: impl FnMut(&[f32]) -> bool) -> Option<()> {
 }
 fn is_ogg(p: &Path) -> bool { let mut b = [0u8; 4]; std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok() && &b == b"OggS" }
 
+/// WAV mono de 16 bits.
+fn wav_file(x: &[f32]) -> Vec<u8> {
+    let n = x.len() as u32 * 2;
+    let mut h = Vec::with_capacity(44 + n as usize);
+    for p in [&b"RIFF"[..], &(36 + n).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(), &48_000u32.to_le_bytes(), &96_000u32.to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &n.to_le_bytes()] { h.extend_from_slice(p) }
+    for v in x { h.extend(((v.clamp(-1., 1.) * 32_767.) as i16).to_le_bytes()) }
+    h
+}
+/// Guarda na pasta do programa um som que nasceu aqui (pronto ou gravado). Devolve o mesmo que `import`.
+pub fn store(x: &[f32], id: u32) -> Option<(String, f32, f32)> {
+    std::fs::create_dir_all(crate::sons::dir()).ok()?;
+    let name = format!("som-{id}.wav");
+    let to = inside(&name)?;
+    std::fs::write(&to, wav_file(x)).ok()?;
+    match probe(&to) { Some((s, g)) => Some((name, s, g)), None => { let _ = std::fs::remove_file(&to); None } }
+}
+/// O mais longo que dá para gravar.
+const LONGEST: usize = 48_000 * 60;
+/// Grava deste microfone até `stop`, tira o silêncio das pontas e guarda. `step(segundos, força)` anda junto.
+/// `None` = não abriu, ou só veio silêncio.
+pub fn record(mic: Option<&str>, id: u32, stop: &AtomicBool, step: &dyn Fn(f32, f32)) -> Option<(String, f32, f32)> {
+    let _c = Com::new();
+    let en = enumerator().ok()?;
+    let mic = match mic { Some(m) => m.to_string(), None => scan(&en).ok()?.mics.into_iter().find(|m| m.is_default)?.id };
+    let mut m = super::engine::Mic::open(&en, &mic).ok()?;
+    m.start().ok()?;
+    let (mut x, t) = (Vec::new(), Instant::now());
+    while !stop.load(Relaxed) && x.len() < LONGEST {
+        std::thread::sleep(Duration::from_millis(20));
+        let from = x.len();
+        // Desconectado no meio: guarda o que já veio.
+        if m.drain(|f, _| x.extend_from_slice(f)).is_err() || (x.is_empty() && t.elapsed() > Duration::from_secs(3)) { break }
+        let new = &x[from..];
+        step(x.len() as f32 / 48_000., if new.is_empty() { 0. } else { (new.iter().map(|v| v * v).sum::<f32>() / new.len() as f32).sqrt() });
+    }
+    drop(m);
+    store(trim(&x)?, id)
+}
+/// Sem o silêncio antes e depois, com uma folga de 0,1 s. `None` = não há som nenhum.
+fn trim(x: &[f32]) -> Option<&[f32]> {
+    let loud = |b: &[f32]| (b.iter().map(|v| v * v).sum::<f32>() / b.len() as f32).sqrt() > 0.004;
+    let (a, b) = (x.chunks(HOP).position(loud)?, x.chunks(HOP).rposition(loud)?);
+    let y = &x[a.saturating_sub(10) * HOP..((b + 11) * HOP).min(x.len())];
+    (y.len() > 48_000 / 5).then_some(y)
+}
+
 /// Copia o som para a pasta do programa e mede. Devolve (arquivo, segundos, ganho); `None` = não é um som.
 pub fn import(from: &Path, id: u32) -> Option<(String, f32, f32)> {
     let ext: String = from.extension()?.to_str()?.to_ascii_lowercase().chars().filter(char::is_ascii_alphanumeric).take(5).collect();
@@ -170,13 +216,9 @@ pub fn import(from: &Path, id: u32) -> Option<(String, f32, f32)> {
     let name = if is_ogg(from) { format!("som-{id}.wav") } else { format!("som-{id}.{ext}") };
     let to = inside(&name)?;
     let done = if is_ogg(from) {
-        let mut n = 0u32;
-        let mut pcm = vec![0u8; 44];
-        ogg(from, |x| { for v in x { pcm.extend(((v.clamp(-1., 1.) * 32_767.) as i16).to_le_bytes()) } n += x.len() as u32; n < 48_000 * 600 })?;
-        let mut h = Vec::with_capacity(44);
-        for p in [&b"RIFF"[..], &(36 + n * 2).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(), &48_000u32.to_le_bytes(), &96_000u32.to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &(n * 2).to_le_bytes()] { h.extend_from_slice(p) }
-        pcm[..44].copy_from_slice(&h);
-        std::fs::write(&to, pcm).is_ok()
+        let mut pcm = vec![];
+        ogg(from, |x| { pcm.extend_from_slice(x); pcm.len() < 48_000 * 600 })?;
+        std::fs::write(&to, wav_file(&pcm)).is_ok()
     } else {
         // Mede antes de copiar: um vídeo enorme sem som não ocupa o disco à toa.
         probe(from)?;
@@ -189,10 +231,15 @@ pub fn import(from: &Path, id: u32) -> Option<(String, f32, f32)> {
 }
 
 /// Duração em segundos e o ganho que deixa este som tão alto quanto os outros. Mede até 10 minutos.
-pub fn probe(path: &Path) -> Option<(f32, f32)> {
+pub fn probe(path: &Path) -> Option<(f32, f32)> { measure(path, (0., 600.)) }
+/// O mesmo ganho, medido só no trecho que toca (começo e fim, em segundos).
+pub fn loudness(path: &Path, clip: (f32, f32)) -> Option<f32> { measure(path, clip).map(|m| m.1) }
+fn measure(path: &Path, (from, to): (f32, f32)) -> Option<(f32, f32)> {
     let _c = Com::new();
+    let most = (((to - from) as f64 * 48_000.) as usize).min(48_000 * 600);
     let (mut n, mut peak, mut blocks, mut acc) = (0usize, 0f32, Vec::new(), (0f32, 0usize));
-    decode(path, 0., |x| {
+    decode(path, from, |x| {
+        let x = &x[..x.len().min(most - n)];
         for v in x {
             peak = peak.max(v.abs());
             acc.0 += v * v;
@@ -200,7 +247,7 @@ pub fn probe(path: &Path) -> Option<(f32, f32)> {
             if acc.1 == 4_800 { blocks.push(acc.0 / 4_800.); acc = (0., 0); }
         }
         n += x.len();
-        n < 48_000 * 600
+        n < most
     }).ok()?;
     if acc.1 > 0 { blocks.push(acc.0 / acc.1 as f32); }
     if n == 0 { return None }
@@ -209,7 +256,7 @@ pub fn probe(path: &Path) -> Option<(f32, f32)> {
     let e = mean(&blocks, mean(&blocks, 1e-6) * 0.1);
     let gain = if e > 0. { (0.1 / e.sqrt()).min(0.95 / peak.max(1e-6)).clamp(0.05, 8.) } else { 1. };
     // Mais longo que o trecho medido: quem sabe a duração é o arquivo.
-    let secs = if n < 48_000 * 600 { None } else { length(path) };
+    let secs = if n < most { None } else { length(path) };
     Some((secs.unwrap_or(n as f32 / 48_000.), gain))
 }
 fn length(path: &Path) -> Option<f32> {
@@ -271,7 +318,8 @@ fn feed(mut tx: RingTx, pad: Pad, mut from: f32, stop: Arc<AtomicBool>, eof: Arc
     }
     eof.store(true, Release);
 }
-fn start(pad: Pad, call: bool, from: f32) -> Voice {
+fn start(mut pad: Pad, call: bool, from: f32) -> Voice {
+    pad.repeat |= pad.back;
     let (tx, rx) = ring(16_384);
     let (stop, eof) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let v = Voice { id: pad.id, pad: pad.clone(), from, rx, stop: stop.clone(), eof: eof.clone(), gain: pad.level * pad.volume, call, fade: 1., leaving: false, ready: false, frames: 0, since: Instant::now() };
@@ -319,8 +367,10 @@ fn apply(v: &mut Vec<Voice>, c: Cmd) {
             let mut was = false;
             for s in v.iter_mut().filter(|s| s.id == pad.id && !s.leaving) { s.leaving = true; was = true }
             if was && !pad.restart { return }
-            // Passou do limite: o mais antigo sai.
-            if v.iter().filter(|s| s.id != 0 && !s.leaving).count() >= PLAYING { if let Some(s) = v.iter_mut().find(|s| s.id != 0 && !s.leaving) { s.leaving = true } }
+            // Um som de fundo por vez. Os outros não o tiram: passou do limite, sai o mais antigo deles.
+            if pad.back && call { for s in v.iter_mut().filter(|s| s.pad.back) { s.leaving = true } }
+            let on = |s: &Voice| s.id != 0 && !s.leaving;
+            if v.iter().filter(|s| on(s)).count() >= PLAYING { if let Some(s) = v.iter_mut().find(|s| on(s) && !s.pad.back) { s.leaving = true } }
             if v.len() < PLAYING * 3 { v.push({ let from = pad.clip().0; start(pad, call, from) }) }
         }
         Cmd::Seek(id, at) => if v.len() < PLAYING * 3 { if let Some(s) = v.iter_mut().find(|s| s.id == id && !s.leaving) {
@@ -328,7 +378,7 @@ fn apply(v: &mut Vec<Voice>, c: Cmd) {
             let n = start(s.pad.clone(), s.call, at.clamp(0., (s.pad.secs - 0.05).max(0.)));
             v.push(n);
         } },
-        Cmd::Stop(id) => for s in v.iter_mut().filter(|s| s.id != 0 && id.is_none_or(|i| i == s.id)) { s.leaving = true },
+        Cmd::Stop(id) => for s in v.iter_mut().filter(|s| s.id != 0 && id.map_or(!s.pad.back, |i| i == s.id)) { s.leaving = true },
         Cmd::Beep(on) => { v.retain(|s| s.id != 0); v.push(beep(on)) }
     }
 }
@@ -488,6 +538,13 @@ mod tests {
         let (x, y) = (probe(&a).unwrap(), probe(&b).unwrap());
         println!("ganhos {x:?} {y:?}");
         assert!((x.1 * 0.9 - y.1 * 0.05).abs() < 0.01 && (x.0 - 1.).abs() < 0.01, "sons igualados");
+        // so o trecho: metade baixa, metade alta
+        let x: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.13).sin() * if i < 48_000 { 0.05 } else { 0.5 }).collect();
+        std::fs::write(&a, wav_file(&x)).unwrap();
+        let (lo, hi) = (loudness(&a, (0., 1.)).unwrap(), loudness(&a, (1., 2.)).unwrap());
+        assert!((lo * 0.05 / (hi * 0.5) - 1.).abs() < 0.03, "{lo} {hi}");
+        let quiet = [vec![0.; 48_000], x[60_000..80_000].to_vec(), vec![0.0005; 30_000]].concat();
+        assert_eq!((trim(&quiet).unwrap().len().abs_diff(20_000 + 9_600) < 2 * HOP, trim(&quiet[..40_000])), (true, None));
         std::fs::write(&a, b"isto nao e som").unwrap();
         assert!(probe(&a).is_none());
         for p in [a, b] { let _ = std::fs::remove_file(p); }
@@ -607,6 +664,17 @@ mod tests {
         ms(400);
         assert_eq!(on(), PLAYING, "nunca mais que o limite");
         tx.send(Cmd::Stop(None)).unwrap();
+        ms(150);
+        assert_eq!(on(), 0);
+        // som de fundo: um por vez, e nem "parar tudo" nem muitos sons juntos o tiram
+        for id in [50, 51] { tx.send(Cmd::Play { pad: Pad { back: true, ..pad(id, false) }, call: true }).unwrap(); }
+        for i in 10..30 { tx.send(Cmd::Play { pad: pad(i, true), call: true }).unwrap(); }
+        ms(400);
+        assert_eq!((on(), s.playing[0].load(Relaxed)), (PLAYING, 51));
+        tx.send(Cmd::Stop(None)).unwrap();
+        ms(900);
+        assert_eq!((on(), s.playing[0].load(Relaxed)), (1, 51), "o fundo continua, repetindo");
+        tx.send(Cmd::Stop(Some(51))).unwrap();
         ms(150);
         assert_eq!(on(), 0);
         drop(tx);

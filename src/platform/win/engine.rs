@@ -207,9 +207,10 @@ impl Downmix {
     }
 }
 
-struct Mic { client: IAudioClient, cap: IAudioCaptureClient, ev: Ev, down: Downmix, id: String, seen: Instant, packets: u32, bad: bool, acc: [f32; HOP], n: usize }
+pub(super) struct Mic { client: IAudioClient, cap: IAudioCaptureClient, ev: Ev, down: Downmix, id: String, seen: Instant, packets: u32, bad: bool, acc: [f32; HOP], n: usize }
 impl Mic {
-    fn open(en: &IMMDeviceEnumerator, id: &str) -> Result<Self> {
+    pub(super) fn start(&self) -> Result<()> { unsafe { self.client.Start() } }
+    pub(super) fn open(en: &IMMDeviceEnumerator, id: &str) -> Result<Self> {
         let dev = open_device(en, id)?;
         let (client, ch) = open_client(&dev, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 100, |c, m| [(c, m), (2, 3), (1, 4)])?;
         let ev = Ev::auto()?;
@@ -220,7 +221,7 @@ impl Mic {
         }
     }
     /// Lê tudo que chegou; chama `f(quadro, instante da primeira amostra)` a cada 480. Devolve falhas.
-    fn drain(&mut self, mut f: impl FnMut(&mut [f32; HOP], i64)) -> Result<u32> {
+    pub(super) fn drain(&mut self, mut f: impl FnMut(&mut [f32; HOP], i64)) -> Result<u32> {
         let (mut glitches, mut n) = (0, 0);
         unsafe {
             while self.cap.GetNextPacketSize()? > 0 {

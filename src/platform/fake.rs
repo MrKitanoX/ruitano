@@ -13,7 +13,7 @@ pub fn cable_info() -> CableInfo {
 pub fn rename_cable(_ours: bool) -> bool { false }
 pub fn mic_volume_step(_: Option<&str>, _: f32) -> Option<f32> { None }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, EffectKey, Profile }
+pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, EffectKey, Profile, Voice, Draw }
 pub mod update {
     #[derive(Clone, Debug, PartialEq)]
     pub struct Release { pub version: String }
@@ -28,6 +28,10 @@ pub fn peaks(_: &std::path::Path, _: usize) -> Option<(Vec<f32>, f32)> { None }
 pub fn send(_: Ask, _: u32) -> bool { false }
 pub fn from_args(_: &[String]) -> bool { false }
 pub fn import(_: &std::path::Path, _: u32) -> Option<(String, f32, f32)> { None }
+pub fn store(_: &[f32], _: u32) -> Option<(String, f32, f32)> { None }
+pub fn loudness(_: &std::path::Path, _: (f32, f32)) -> Option<f32> { None }
+pub fn record(_: Option<&str>, _: u32, _: &std::sync::atomic::AtomicBool, _: &dyn Fn(f32, f32)) -> Option<(String, f32, f32)> { None }
+pub fn windows_open() -> Vec<(String, String)> { vec![("jogo.exe".into(), "Jogo de exemplo".into())] }
 pub fn photo(_: &std::path::Path) -> Option<Vec<u8>> { None }
 pub fn set_autostart(_on: bool) {}
 pub fn open_url(_url: &str) {}

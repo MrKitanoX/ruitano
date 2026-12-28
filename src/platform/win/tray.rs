@@ -4,6 +4,7 @@
 //! `WM_CLOSE` nela encerra o motor com tudo limpo: é assim que um instalador deve fechá-lo.
 use super::apps::{image_path, OwnedHandle};
 use crate::config::Config;
+use super::aviso::{Mood, Toast};
 use super::sounds::Cmd as Sound;
 use crate::dsp::efeitos;
 use crate::sons::{Act, Board, Disk, ACTS};
@@ -18,7 +19,7 @@ use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,9 +31,11 @@ const WM_OPEN_UI: u32 = WM_APP + 2;
 const WM_ASK: u32 = WM_APP + 3;
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(usize)]
-pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, /** tecla de um efeito: liga, ou desliga se já é ele */ EffectKey, Profile }
+pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, /** tecla de um efeito: liga, ou desliga se já é ele */ EffectKey, Profile, /** uma voz montada: liga, ou desliga se já é ela */ Voice, /** um som ao acaso: 0 = de todos, senão a categoria na ordem de `Board::groups` */ Draw }
 const HOTKEY: i32 = 0x100;
 const TIMER: usize = 1;
+/// enquanto a tecla de um efeito está apertada
+const TIMER_HOLD: usize = 2;
 const CMD_OPEN: usize = 1;
 const CMD_FILTER: usize = 2;
 const CMD_AUTOSTART: usize = 3;
@@ -84,8 +87,10 @@ fn parse(args: &[String], board: impl Fn() -> Board) -> Option<Vec<(Ask, u32)>> 
         let (ask, n) = match a.as_str() {
             "--tocar" => match next(i).and_then(|s| board().find(s).map(|p| p.id)) { Some(id) => (Ask::Play, id), None => { any = true; continue } },
             "--perfil" => match next(i).and_then(|s| board().find_profile(s).map(|p| p.id)) { Some(id) => (Ask::Profile, id), None => { any = true; continue } },
+            "--voz" => match next(i).and_then(|s| board().find_voice(s).map(|p| p.id)) { Some(id) => (Ask::Voice, id), None => { any = true; continue } },
+            "--sortear" => match next(i) { None => (Ask::Draw, 0), Some(g) => match board().find_group(g) { Some(k) => (Ask::Draw, k as u32 + 1), None => { any = true; continue } } },
             "--parar" => (Ask::StopAll, 0),
-            "--mudo" => (Ask::Mute, 0),
+            "--mudo" => (Ask::Mute, match next(i) { Some("ligar") => 1, Some("desligar") => 2, _ => 0 }),
             "--filtro" => (Ask::Filter, 0),
             "--efeito" => match next(i) { Some(e) => (Ask::Effect, efeitos::index_of(e)), None => (Ask::ToggleEffect, 0) },
             _ => continue,
@@ -94,6 +99,28 @@ fn parse(args: &[String], board: impl Fn() -> Board) -> Option<Vec<(Ask, u32)>> 
         v.push((ask, n));
     }
     any.then_some(v)
+}
+
+/// Uma voz montada, pela tecla ou pelo Stream Deck: a mesma de novo desliga.
+fn pick_voice(c: &mut Config, set: [f32; 5]) {
+    let same = c.effect_on && efeitos::index_of(&c.effect) as usize == efeitos::MINE && c.my_voice == set;
+    c.effect_on = !same;
+    c.effect = efeitos::EFFECTS[efeitos::MINE].0.into();
+    c.my_voice = set;
+}
+/// O perfil que o programa da frente ligou: qual programa, qual perfil e como estava antes.
+struct Auto { pid: u32, id: u32, before: crate::config::Settings }
+/// O programa da frente: (número do processo, nome do arquivo).
+fn in_front() -> Option<(u32, String)> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)); }
+    let p = image_path(pid).filter(|_| pid != 0)?;
+    Some((pid, p.rsplit(['\\', '/']).next()?.to_string()))
+}
+/// Só com a permissão mais fraca: jogos com proteção recusam as outras.
+fn alive(pid: u32) -> bool {
+    let mut code = 0;
+    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(OwnedHandle).is_some_and(|h| GetExitCodeProcess(h.0, &mut code).is_ok()) && code == 259 /* ainda aberto */ }
 }
 
 /// O efeito depois de um pedido. Desligar guarda qual era, para ligar de novo.
@@ -264,6 +291,14 @@ struct Tray {
     engine: RefCell<Option<super::engine::Engine>>,
     board: RefCell<Board>,
     keys: RefCell<Vec<Key>>,
+    toast: Toast,
+    /// o que a bandeja precisa dos ajustes, relido só quando mudam: (`config_gen`, avisar na tela, trocar de perfil sozinho)
+    prefs: Cell<(u32, bool, bool)>,
+    auto: RefCell<Option<Auto>>,
+    /// tecla de efeito apertada agora
+    held: Cell<u32>,
+    /// último som sorteado
+    drawn: Cell<u32>,
 }
 /// Um atalho: o que faz, e se o Windows o entregou a nós. O número dele é a posição na lista.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -309,7 +344,68 @@ impl Tray {
             s, hwnd: Default::default(), icon: RefCell::new(Icon::load()), icon_mute: RefCell::new(Icon::mute()), added: Cell::new(false), tip: Default::default(), child: RefCell::new(None),
             fast: Cell::new(None), taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }, menu_open: Cell::new(false),
             engine: RefCell::new(None), board: RefCell::new(board), keys: Default::default(),
+            toast: Toast::new(), prefs: Cell::new((u32::MAX, true, true)), auto: Default::default(), held: Default::default(), drawn: Default::default(),
         }
+    }
+    fn prefs(&self) -> (bool, bool) {
+        let g = self.s.config_gen.load(Relaxed);
+        let p = self.prefs.get();
+        if p.0 == g { return (p.1, p.2) }
+        let c = Config::load();
+        self.prefs.set((g, c.toast, c.auto_profile));
+        (c.toast, c.auto_profile)
+    }
+    /// Com a janela do RUITANO na frente, ela mesma já mostra.
+    fn tell(&self, text: &str, mood: Mood) {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)); }
+        if self.prefs().0 && !cfg!(test) && self.s.ui_alive.load(Relaxed) != pid.wrapping_add(1) { self.toast.show(text, mood); }
+    }
+    /// Perfil por programa: liga quando ele vem para a frente e volta ao que era quando ele fecha. Trocar de janela no
+    /// meio do jogo não mexe em nada, e uma troca feita à mão vale até o programa fechar.
+    fn follow_app(&self) {
+        if let Some(a) = self.auto.take() {
+            if alive(a.pid) { *self.auto.borrow_mut() = Some(a); } else { return self.leave_app(a) }
+        }
+        if !self.board.borrow().profiles.iter().any(|p| !p.app.is_empty()) || !self.prefs().1 { return }
+        let Some((pid, exe)) = in_front() else { return };
+        if self.auto.borrow().as_ref().is_some_and(|a| a.pid == pid) { return }
+        let Some(p) = self.board.borrow().profiles.iter().find(|p| p.app.eq_ignore_ascii_case(&exe)).cloned() else { return };
+        let old = self.auto.take();
+        let before = old.map_or_else(|| Config::load().settings(), |a| a.before);
+        *self.auto.borrow_mut() = Some(Auto { pid, id: p.id, before });
+        self.wear(&p.set, &p.name);
+    }
+    fn leave_app(&self, a: Auto) {
+        let now = Config::load().settings();
+        // Mexeu nos ajustes durante o jogo: fica como a pessoa deixou.
+        if self.board.borrow().profile(a.id).is_some_and(|p| p.set.same(&now)) && !a.before.same(&now) { self.wear(&a.before, "de antes"); }
+    }
+    fn wear(&self, set: &crate::config::Settings, name: &str) {
+        let was = self.s.push_talk.load(Relaxed) != 0;
+        self.save(|c| { c.wear(set); self.s.apply(c); });
+        // O perfil abriu ou fechou o microfone: o mesmo bipe da tecla de mudo avisa.
+        if set.push_talk != was && self.s.muted.load(Relaxed) == 0 { self.sound(Sound::Beep(was)); }
+        self.tell(&format!("Perfil {name}"), Mood::Info);
+        self.update_tip();
+    }
+    /// Um atalho apertado. Com "só enquanto aperto", o efeito entra agora e sai ao soltar, sem gravar nada.
+    fn hot(&self, k: Key) {
+        if !matches!(k.ask, Ask::EffectKey | Ask::Voice) || !Config::load().effect_hold { return self.ask(k.ask as usize, k.n) }
+        if k.ask == Ask::Voice {
+            let Some(set) = self.board.borrow().voice(k.n).map(|v| v.set) else { return };
+            for (a, v) in self.s.my_voice.iter().zip(set) { shared::setf(a, v) }
+        }
+        self.s.effect.store(if k.ask == Ask::Voice { efeitos::MINE as u32 } else { k.n }, Relaxed);
+        self.held.set(k.code & 0xFFFF);
+        unsafe { SetTimer(Some(self.hwnd.get()), TIMER_HOLD, 25, None); }
+    }
+    fn hold_tick(&self) {
+        if unsafe { GetAsyncKeyState(self.held.get() as i32) } as u16 & 0x8000 != 0 { return }
+        unsafe { let _ = KillTimer(Some(self.hwnd.get()), TIMER_HOLD); }
+        let c = Config::load();
+        for (a, v) in self.s.my_voice.iter().zip(c.my_voice) { shared::setf(a, v) }
+        self.s.effect.store(if c.effect_on { efeitos::index_of(&c.effect) } else { 0 }, Relaxed);
     }
     fn data(&self) -> NOTIFYICONDATAW {
         let mut d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd.get(), uID: 1, ..Default::default() };
@@ -355,6 +451,7 @@ impl Tray {
             if b.disk != Disk::Unread { *self.board.borrow_mut() = b; self.bind(); }
         }
         self.retry_keys();
+        self.follow_app();
         // Com a janela aberta ela pode pedir para sair; fechada, acorda uma vez a cada 2 s.
         if self.fast.replace(Some(open)) != Some(open) {
             unsafe { SetCoalescableTimer(Some(self.hwnd.get()), TIMER, if open { 500 } else { 2000 }, None, if open { 100 } else { 1000 }); }
@@ -398,7 +495,8 @@ impl Tray {
                 let b = self.board.borrow();
                 if !b.profiles.is_empty() { if let Ok(sub) = CreatePopupMenu() {
                     let now = Config::load().settings();
-                    for p in &b.profiles { let _ = AppendMenuW(sub, MF_STRING | check(p.set.same(&now)), CMD_PROFILE + p.id as usize, &HSTRING::from(p.name.replace('&', "&&"))); }
+                    // `WM_COMMAND` só leva 16 bits
+                    for p in b.profiles.iter().filter(|p| p.id < 60_000) { let _ = AppendMenuW(sub, MF_STRING | check(p.set.same(&now)), CMD_PROFILE + p.id as usize, &HSTRING::from(p.name.replace('&', "&&"))); }
                     let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Perfis"));
                 } }
                 drop(b);
@@ -425,7 +523,7 @@ impl Tray {
             for i in 0..keys.len() { let _ = UnregisterHotKey(h, HOTKEY + i as i32); }
             keys.clear();
             let acts = b.keys.iter().zip(ACTS).map(|(k, a)| (*k, match a.0 { Act::Mute => Ask::Mute, Act::Stop => Ask::StopAll, Act::Effect => Ask::ToggleEffect, Act::Filter => Ask::Filter }, 0));
-            for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.profiles.iter().map(|p| (p.key, Ask::Profile, p.id))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
+            for (k, ask, n) in acts.chain(efeitos::EFFECTS.iter().enumerate().map(|(i, e)| (b.effect_key(e.0), Ask::EffectKey, i as u32))).chain(b.voices.iter().map(|p| (p.key, Ask::Voice, p.id))).chain(b.groups().into_iter().enumerate().map(|(i, g)| (b.group_keys.get(g).copied().unwrap_or(0), Ask::Draw, i as u32 + 1))).chain(b.profiles.iter().map(|p| (p.key, Ask::Profile, p.id))).chain(b.pads.iter().map(|p| (p.key, Ask::Play, p.id))).filter(|k| k.0 != 0) {
                 let ok = self.take_key(keys.len(), k);
                 keys.push(Key { ask, n, code: k, ok });
             }
@@ -451,32 +549,46 @@ impl Tray {
     }
     fn sound(&self, c: Sound) { if let Some(e) = &*self.engine.borrow() { e.sound(c) } }
     fn ask(&self, a: usize, n: u32) {
-        const A: [Ask; 11] = [Ask::Profile, Ask::Play, Ask::Preview, Ask::StopOne, Ask::StopAll, Ask::Mute, Ask::Filter, Ask::Effect, Ask::ToggleEffect, Ask::Reload, Ask::EffectKey];
+        const A: [Ask; 13] = [Ask::Voice, Ask::Draw, Ask::Profile, Ask::Play, Ask::Preview, Ask::StopOne, Ask::StopAll, Ask::Mute, Ask::Filter, Ask::Effect, Ask::ToggleEffect, Ask::Reload, Ask::EffectKey];
         let Some(a) = A.into_iter().find(|x| *x as usize == a) else { return };
         match a {
             Ask::Play | Ask::Preview => { let p = self.board.borrow().pad(n).cloned(); if let Some(pad) = p { self.sound(Sound::Play { pad, call: a == Ask::Play }) } }
             Ask::StopOne => self.sound(Sound::Stop(Some(n))),
             Ask::StopAll => self.sound(Sound::Stop(None)),
             Ask::Mute => {
-                let mute = self.s.muted.load(Relaxed) == 0;
+                let was = self.s.muted.load(Relaxed) != 0;
+                let mute = match n { 1 => true, 2 => false, _ => !was };
+                if mute == was { return }
                 self.s.muted.store(mute as u32, Relaxed);
                 self.sound(Sound::Beep(!mute));
+                if mute { self.tell("Microfone mudo", Mood::Off) } else { self.tell("Microfone ligado", Mood::On) }
                 self.update_tip();
             }
             Ask::Filter => self.command(CMD_FILTER),
-            Ask::Effect | Ask::ToggleEffect | Ask::EffectKey => self.save(|c| {
+            Ask::Effect | Ask::ToggleEffect | Ask::EffectKey => { self.save(|c| {
                 pick_effect(c, a, n);
                 self.s.effect.store(if c.effect_on { efeitos::index_of(&c.effect) } else { 0 }, Relaxed);
-            }),
-            Ask::Profile => {
-                let set = self.board.borrow().profile(n).map(|p| p.set.clone());
-                if let Some(set) = set {
-                    let was = self.s.push_talk.load(Relaxed) != 0;
-                    self.save(|c| { c.wear(&set); self.s.apply(c); });
-                    // O perfil abriu ou fechou o microfone: o mesmo bipe da tecla de mudo avisa.
-                    if set.push_talk != was && self.s.muted.load(Relaxed) == 0 { self.sound(Sound::Beep(was)); }
-                    self.update_tip();
+            }); self.tell(&effect_name(self.s).map_or("Sua voz, sem efeito".into(), |e| format!("Efeito {e}")), Mood::Info) }
+            Ask::Voice => {
+                let v = self.board.borrow().voice(n).cloned();
+                if let Some(v) = v {
+                    self.save(|c| { pick_voice(c, v.set); self.s.apply(c); });
+                    self.tell(&if self.s.effect.load(Relaxed) != 0 { format!("Voz {}", v.name) } else { "Sua voz, sem efeito".into() }, Mood::Info);
                 }
+            }
+            Ask::Draw => {
+                let pad = {
+                    let b = self.board.borrow();
+                    let g = if n == 0 { Some("") } else { b.groups().get(n as usize - 1).copied() };
+                    // o relógio do Windows, embaralhado: basta para um sorteio
+                    let r = (unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } as u32).wrapping_mul(0x9E37_79B1) >> 8;
+                    g.and_then(|g| b.draw(g, self.drawn.get(), r)).and_then(|id| b.pad(id)).cloned()
+                };
+                if let Some(pad) = pad { self.drawn.set(pad.id); self.sound(Sound::Play { pad, call: true }) }
+            }
+            Ask::Profile => {
+                let p = self.board.borrow().profile(n).cloned();
+                if let Some(p) = p { self.wear(&p.set, &p.name); }
             }
             // tem dois números: atendido na mensagem
             Ask::Seek => {}
@@ -511,6 +623,8 @@ impl Tray {
     }
     /// Encerra tudo: a janela vê `quit` (e recebe WM_CLOSE) e o motor sai do laço de mensagens.
     fn quit(&self) {
+        // Fechado com o jogo aberto: na próxima vez, começa com os ajustes de sempre.
+        if let Some(a) = self.auto.take() { self.leave_app(a); }
         self.s.quit.store(1, Release);
         unsafe {
             if let Some(h) = live_ui(self.s).and_then(find_ui_window) { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); }
@@ -604,8 +718,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_OPEN_UI => t.open_ui(),
         WM_ASK if wp.0 == Ask::Seek as usize => t.sound(Sound::Seek(lp.0 as u32, (lp.0 as i64 >> 32) as f32 / 1000.)),
         WM_ASK => t.ask(wp.0, lp.0 as u32),
-        WM_HOTKEY => { let k = t.keys.borrow().get((wp.0 as i32 - HOTKEY) as usize).copied(); if let Some(k) = k { t.ask(k.ask as usize, k.n) } }
+        WM_HOTKEY => { let k = t.keys.borrow().get((wp.0 as i32 - HOTKEY) as usize).copied(); if let Some(k) = k { t.hot(k) } }
         WM_COMMAND => t.command(wp.0 & 0xFFFF),
+        WM_TIMER if wp.0 == TIMER_HOLD => t.hold_tick(),
         WM_TIMER => t.tick(),
         WM_CLOSE => t.quit(),
         WM_QUERYENDSESSION => return LRESULT(1),
@@ -780,14 +895,23 @@ mod tests {
         assert_eq!((go(Ask::Effect, 2), go(Ask::ToggleEffect, 0), go(Ask::ToggleEffect, 0), go(Ask::Effect, 0), go(Ask::Effect, 99)), (2, 0, 2, 0, 0));
     }
     #[test]
+    fn tecla_de_uma_voz() {
+        let mut c = Config { effect: "robo".into(), effect_on: true, ..Default::default() };
+        let (a, b) = ([1., 0., 0., 0., 0.], [2., 0., 0., 0., 0.]);
+        let mut go = |v| { pick_voice(&mut c, v); (c.effect_on, c.effect == "minha", c.my_voice[0]) };
+        assert_eq!((go(a), go(b), go(b), go(b)), ((true, true, 1.), (true, true, 2.), (false, true, 2.), (true, true, 2.)));
+    }
+    #[test]
     fn comandos_do_stream_deck() {
-        let b = || Board { pads: vec![crate::sons::Pad { id: 7, name: "Minha Buzina".into(), ..Default::default() }], ..Default::default() };
+        let b = || Board { voices: vec![crate::sons::Voice { id: 3, name: "Vovó".into(), ..Default::default() }], pads: vec![crate::sons::Pad { id: 7, name: "Minha Buzina".into(), group: "Memes".into(), ..Default::default() }], ..Default::default() };
         let p = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), b);
         assert_eq!((p(&["--ui"]), p(&["--hidden"]), p(&[])), (None, None, None));
         assert_eq!(p(&["--tocar", "7"]), Some(vec![(Ask::Play, 7)]));
         assert_eq!(p(&["--tocar", "minha buzina"]), Some(vec![(Ask::Play, 7)]));
         assert_eq!((p(&["--tocar", "outra"]), p(&["--tocar"])), (Some(vec![]), Some(vec![])));
         assert_eq!(p(&["--mudo", "--parar"]), Some(vec![(Ask::Mute, 0), (Ask::StopAll, 0)]));
+        assert_eq!((p(&["--mudo", "ligar"]), p(&["--mudo", "desligar"]), p(&["--voz", "vovo"]), p(&["--voz"])), (Some(vec![(Ask::Mute, 1)]), Some(vec![(Ask::Mute, 2)]), Some(vec![(Ask::Voice, 3)]), Some(vec![])));
+        assert_eq!((p(&["--sortear"]), p(&["--sortear", "memes"]), p(&["--sortear", "outra"])), (Some(vec![(Ask::Draw, 0)]), Some(vec![(Ask::Draw, 1)]), Some(vec![])));
         assert_eq!((p(&["--efeito", "robo"]), p(&["--efeito"]), p(&["--filtro"])), (Some(vec![(Ask::Effect, 5)]), Some(vec![(Ask::ToggleEffect, 0)]), Some(vec![(Ask::Filter, 0)])));
         for (_, _, c) in ACTS { assert_eq!(p(&[c]).unwrap().len(), 1, "{c}"); }
     }
@@ -836,6 +960,13 @@ mod tests {
             let c = Config::load();
             assert_eq!((c.settings() == jogo, c.mic_id.as_deref(), v(&s.effect), s.mine()[0], s.talk()), (true, Some("meu"), 18, 3., Some(0xE8)), "perfil");
             t.command(CMD_PROFILE + 4);
+            assert!(run(&["--mudo", "ligar"]) && v(&s.muted) == 1 && run(&["--mudo", "ligar"]) && v(&s.muted) == 1);
+            assert!(run(&["--mudo", "desligar"]) && v(&s.muted) == 0);
+            // perfil do programa da frente (este teste faz de conta que ja o viu) volta ao que era quando ele fecha
+            let before = Config { intensity: 0.33, ..Default::default() }.settings();
+            t.auto.replace(Some(Auto { pid: u32::MAX, id: 4, before: before.clone() }));
+            t.follow_app();
+            assert!(t.auto.borrow().is_none() && Config::load().settings() == before);
             assert!(run(&["--tocar", "nao existe"]) && run(&["--parar"]));
             Board::default().save().unwrap();
             send(Ask::Reload, 0);

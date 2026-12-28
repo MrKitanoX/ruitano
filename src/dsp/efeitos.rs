@@ -5,7 +5,7 @@ use crate::HOP;
 use std::f32::consts::{PI, TAU};
 
 /// (identificador gravado na config e usado em `--efeito`, nome, descricao). O indice 0 e "sem efeito".
-pub const EFFECTS: [(&str, &str, &str); 19] = [
+pub const EFFECTS: [(&str, &str, &str); 23] = [
     ("nenhum", "Normal", "Sua voz, sem efeito"),
     ("grossa", "Voz grossa", "Mais grave"),
     ("fina", "Voz fina", "Mais aguda"),
@@ -25,15 +25,20 @@ pub const EFFECTS: [(&str, &str, &str); 19] = [
     ("idosa", "Idosa", "Trêmula, de mais idade"),
     ("sussurro", "Sussurro", "Só o sopro, sem voz"),
     ("minha", "Minha voz", "Do jeito que você montou"),
+    // novos so daqui para baixo: o indice circula entre a janela e o motor
+    ("afinado", "Afinado", "Cada palavra cai em uma nota"),
+    ("coro", "Coro", "Várias pessoas falando junto"),
+    ("ligacao", "Ligação ruim", "Telefone sem sinal"),
+    ("videogame", "Videogame", "Console antigo"),
 ];
 /// O efeito que a pessoa monta (`Config::my_voice`).
 pub const MINE: usize = 18;
 /// Ordem na janela, sem "Minha voz", que tem lugar proprio. O indice nao muda: e o que os processos trocam entre si.
-pub const ORDER: [usize; 18] = [0, 12, 13, 1, 2, 14, 15, 16, 17, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+pub const ORDER: [usize; 22] = [0, 12, 13, 1, 2, 14, 15, 16, 17, 19, 20, 3, 4, 5, 6, 22, 7, 8, 21, 9, 10, 11];
 pub fn index_of(id: &str) -> u32 { EFFECTS.iter().position(|e| e.0.eq_ignore_ascii_case(id)).unwrap_or(0) as u32 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Biquad { b: [f32; 3], a: [f32; 2], z: [f32; 2] }
+pub(super) struct Biquad { b: [f32; 3], a: [f32; 2], pub(super) z: [f32; 2] }
 impl Biquad {
     /// Passa-baixa (`high` = false) ou passa-alta de 2a ordem.
     pub(super) fn new(f: f32, q: f32, high: bool) -> Self {
@@ -158,9 +163,9 @@ impl Effects {
     pub fn set_mine(&mut self, m: [f32; 5]) { for ((v, x), (lo, hi)) in self.mine[1].iter_mut().zip(m).zip(crate::config::MY_RANGE) { *v = if x.is_finite() { x.clamp(lo, hi) } else { 0. } } }
     fn enter(&mut self, kind: u32, amount: f32) {
         // So limpa o que o efeito usa: zerar tudo tocaria memoria a toa.
-        match kind { 1..=4 | 6 => self.pitch.clear(), 12..=18 => self.throat.clear(), _ => {} }
+        match kind { 1..=4 | 6 => self.pitch.clear(), 12..=19 => self.throat.clear(), _ => {} }
         self.mine[0] = self.mine[1];
-        match kind { 5 | 8 | 10 | 11 | 18 => self.line.clear(), 9 => self.room.clear(), _ => {} }
+        match kind { 5 | 8 | 10 | 11 | 18 | 20 | 21 => self.line.clear(), 9 => self.room.clear(), _ => {} }
         (self.cur, self.mix, self.amount, self.ph, self.env, self.lp) = (kind, 0., amount, [0.; 2], 0., 0.);
         self.q = match kind {
             2 | 4 => [Biquad::new(12_500., 0.7, false); 3], // o que passaria de 24 kHz voltaria como chiado
@@ -171,6 +176,10 @@ impl Effects {
             12 | 15 => [Biquad::new(130., 0.7, true), Biquad::default(), Biquad::default()],
             17 => [Biquad::new(350., 0.7, true), Biquad::default(), Biquad::default()],
             18 => [Biquad::new(70., 0.7, true), Biquad::new(4_200., 0.7, false), Biquad::default()],
+            19 => [Biquad::new(70., 0.7, true), Biquad::default(), Biquad::default()],
+            20 => [Biquad::new(140., 0.7, true), Biquad::new(9_000., 0.7, false), Biquad::default()],
+            21 => [Biquad::new(380., 0.9, true), Biquad::new(2_900., 1.1, false), Biquad::new(3_400., 0.7, false)],
+            22 => [Biquad::new(3_200., 0.7, false), Biquad::new(5_500., 0.7, false), Biquad::new(90., 0.7, true)],
             _ => [Biquad::default(); 3],
         };
     }
@@ -272,6 +281,47 @@ impl Effects {
                 self.lp += (e - self.lp) * 0.45;
                 self.line.push(y + self.lp * 0.5);
                 y + self.lp * 0.75 * echo
+            }
+            19 => { let y = self.throat.run(x, Shape { tone: Tone::Notes(0.55 + 0.45 * a), size: 1., shake: 0., whisper: false }); self.q[0].run(y) }
+            20 => {
+                // Quatro copias, cada uma no seu tempo e um pouco fora do tom: o atraso que anda e que desafina.
+                self.line.push(x);
+                let (p, q) = (self.turn(0, 0.43) * TAU, self.turn(1, 0.67) * TAU);
+                let d = 60. + 70. * a;
+                let y = [(700., p.sin()), (1_150., q.sin()), (1_650., -p.cos()), (2_250., -q.cos())].iter().map(|(at, w)| self.line.read(at + d * w)).sum::<f32>();
+                let y = self.q[0].run(y);
+                x * (0.9 - 0.25 * a) + self.q[1].run(y) * (0.22 + 0.23 * a)
+            }
+            21 => {
+                let y = self.q[0].run(x);
+                let y = (self.q[1].run(y) * (2.5 + 3. * a)).tanh() * (0.5 - 0.12 * a);
+                self.line.push(y);
+                // A cada 20 ms o sinal pode sumir: repete o pedaco anterior, cada vez mais fraco, como um celular faz.
+                let was = self.ph[0];
+                if self.turn(0, 50.) < was {
+                    self.noise = self.noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let dice = (self.noise >> 9) as f32 / 8_388_608.;
+                    self.env = if dice < if self.env > 0. { 0.45 + 0.2 * a } else { 0.02 + 0.1 * a } { (self.env + 1.).min(4.) } else { 0. };
+                }
+                self.lp += ((self.env > 0.) as u32 as f32 - self.lp) * 0.02;
+                let old = self.line.at((960. * self.env.max(1.)) as usize) * (1.1 - 0.25 * self.env.max(1.));
+                let y = y + (old - y) * self.lp;
+                // poucos degraus, mais finos no som baixo: o ruido some junto com a fala
+                let n = 26. - 14. * a;
+                let c = (y.abs().sqrt() * n).round() / n;
+                self.q[2].run((c * c).copysign(y))
+            }
+            22 => {
+                let x = self.q[0].run(x);
+                let x = self.q[2].run(x);
+                // segura cada amostra por um tempo e arredonda: o chip de 8 bits
+                let was = self.ph[0];
+                if self.turn(0, 11_000. - 6_000. * a) < was {
+                    let n = 14. - 8. * a;
+                    let c = ((x.abs() * 1.6).min(1.).sqrt() * n).round() / n;
+                    self.lp = (c * c / 1.6).copysign(x);
+                }
+                self.q[1].run(self.lp)
             }
             _ => {
                 self.line.push(x);

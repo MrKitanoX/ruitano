@@ -227,6 +227,7 @@ impl Board {
         for p in &self.pads { if !p.group.is_empty() && !v.contains(&p.group.as_str()) { v.push(&p.group) } }
         v
     }
+    pub fn find_group(&self, s: &str) -> Option<usize> { let low = plain(s.trim()); self.groups().iter().position(|g| plain(g) == low) }
     /// Um som qualquer da categoria (todas, se vazia), menos `last` quando ha outro. `r` = numero ao acaso.
     pub fn draw(&self, group: &str, last: u32, r: u32) -> Option<u32> {
         let g = plain(group.trim());

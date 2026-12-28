@@ -303,6 +303,33 @@ pub fn list_apps() -> Vec<AppInfo> {
     v
 }
 
+/// Programas com janela aberta: (nome do arquivo, título). Para ligar um perfil a um jogo.
+pub fn windows_open() -> Vec<(String, String)> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let v = &mut *(l.0 as *mut Vec<u32>);
+        let tool = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        if IsWindowVisible(h).as_bool() && !tool && GetWindowTextLengthW(h) > 0 && GetWindow(h, GW_OWNER).is_err() {
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != 0 && !v.contains(&pid) { v.push(pid) }
+        }
+        true.into()
+    }
+    let mut pids: Vec<u32> = vec![];
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut pids as *mut _ as isize)); }
+    let mut v: Vec<(String, String)> = vec![];
+    for pid in pids.into_iter().filter(|p| *p != std::process::id()) {
+        let Some(exe) = image_path(pid).and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_string)) else { continue };
+        // peças do próprio Windows, que estão sempre abertas
+        if ["explorer.exe", "applicationframehost.exe", "textinputhost.exe", "systemsettings.exe", "ruitano.exe"].contains(&exe.to_lowercase().as_str()) || v.iter().any(|x| x.0.eq_ignore_ascii_case(&exe)) { continue }
+        let title = friendly_title(pid, &exe);
+        v.push((exe, title));
+    }
+    v.sort_by_cached_key(|a| a.1.to_lowercase());
+    v
+}
+
 /// Processo raiz do app. Com várias instâncias do mesmo programa, prefere a que está com som;
 /// no empate fica na atual, para não ficar pulando entre instâncias caladas.
 fn find_target(exe: &str, current: Option<u32>) -> Option<u32> {

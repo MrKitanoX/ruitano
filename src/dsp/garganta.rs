@@ -23,7 +23,7 @@ const HOLD: [f32; 2] = [0.6, 0.45];
 const PULL: [f32; 3] = [0.25, 0.1, 0.05];
 
 #[derive(Clone, Copy)]
-pub enum Tone { /** multiplica o tom */ By(f32), /** leva o tom medio de quem fala ate esta altura (Hz), dentro da faixa de multiplicacao */ To(f32, f32, f32) }
+pub enum Tone { /** puxa cada momento da fala para a nota mais perto; 1 = toda a distancia */ Notes(f32), /** multiplica o tom */ By(f32), /** leva o tom medio de quem fala ate esta altura (Hz), dentro da faixa de multiplicacao */ To(f32, f32, f32) }
 #[derive(Clone, Copy)]
 pub struct Shape { pub tone: Tone, /** > 1 = garganta menor */ pub size: f32, /** tremor, 0..1 */ pub shake: f32, /** sem cordas vocais: so sopro */ pub whisper: bool }
 
@@ -40,11 +40,20 @@ pub struct Throat {
     mark: f64, back: f64, next: f64, ratio: f32, ph: f32, rnd: u32,
     /// Forca media da voz antes e depois (~0,4 s): o volume sai igual ao que entrou.
     force: [f32; 2],
+    /// nota em que a voz esta presa (0 = nenhuma), em semitons
+    note: f32,
+}
+/// A nota da escala maior mais perto de `s` semitons; fica na de antes ate a voz passar bem do meio do caminho.
+fn nearest(s: f32, held: f32) -> f32 {
+    const MAJOR: [f32; 7] = [0., 2., 4., 5., 7., 9., 11.];
+    let oct = (s / 12.).floor() * 12.;
+    let best = (-1..=1).flat_map(|o| MAJOR.map(|m| oct + o as f32 * 12. + m)).min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs())).unwrap_or(s);
+    if held != 0. && (held - s).abs() < (best - s).abs() + 0.45 { held } else { best }
 }
 impl Throat {
     pub fn new() -> Self {
         Self { x: vec![0.; N].into(), lo: vec![0.; N].into(), hi: vec![0.; N].into(), cut: Self::split(), n: N, d: vec![0.; 512].into(), dn: 512, lp: [Biquad::new(1_100., 0.7, false); 2], out: vec![0.; N].into(),
-            t: 0., last: [0.; 3], base: 0., seen: 0, mark: N as f64, back: 0., next: N as f64, ratio: 1., ph: 0., rnd: 1, force: [0.; 2] }
+            t: 0., last: [0.; 3], base: 0., seen: 0, mark: N as f64, back: 0., next: N as f64, ratio: 1., ph: 0., rnd: 1, force: [0.; 2], note: 0. }
     }
     fn split() -> [Biquad; 4] { [false, false, true, true].map(|high| Biquad::new(SPLIT, 0.7071, high)) }
     /// Recomeca, mas lembra o tom de quem fala.
@@ -54,6 +63,7 @@ impl Throat {
         (self.n, self.dn, self.t, self.last, self.mark, self.next, self.ph) = (N, 512, 0., [0.; 3], N as f64, N as f64, 0.);
         self.back = 0.;
         self.force = [0.; 2];
+        self.note = 0.;
     }
     fn dice(&mut self) -> f32 { self.rnd = self.rnd.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (self.rnd >> 9) as f32 / 4_194_304. - 1. }
     /// Periodo do trecho mais recente, ou 0.
@@ -162,8 +172,16 @@ impl Throat {
                 let (now, t) = (self.n as f64, self.t as f64);
                 if now - self.mark > 5. * t { (self.mark, self.back) = (now - 2. * t, 0.); }
                 while self.mark + 2. * t + 4. < now { self.back = self.step().max(40.); self.mark += self.back; }
-                let want = match k.tone { Tone::By(r) => r, Tone::To(hz, lo, hi) => (hz / self.base.exp2()).clamp(lo, hi) };
-                self.ratio += (want - self.ratio) * 0.2;
+                let want = match k.tone {
+                    Tone::By(r) => r, Tone::To(hz, lo, hi) => (hz / self.base.exp2()).clamp(lo, hi),
+                    Tone::Notes(pull) => {
+                        let s = 69. + 12. * (48_000. / if self.back > 0. { self.back as f32 } else { self.t } / 440.).log2();
+                        self.note = nearest(s, self.note);
+                        ((self.note - s) * pull / 12.).exp2()
+                    }
+                };
+                // para prender na nota, a correcao tem que chegar junto com a fala
+                self.ratio += (want - self.ratio) * if matches!(k.tone, Tone::Notes(_)) { 0.6 } else { 0.2 };
                 let w = (self.ph * TAU).sin();
                 let r = self.ratio * (1. + k.shake * (0.07 * w + 0.025 * self.dice()));
                 let g = (k.size / r).sqrt() * (1. + 0.35 * k.shake * w);
