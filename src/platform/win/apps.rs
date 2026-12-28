@@ -82,6 +82,16 @@ impl Procs {
         }
         cur
     }
+    /// Que processo capturar para pegar o som deste. O Windows não põe o WebView2 na árvore do app que o hospeda:
+    /// capturar o app devolve silêncio puro, então o alvo é o WebView2 dele (o de cima, que tem os outros dentro).
+    fn part(&self, pid: u32) -> u32 {
+        if !is_webview(self.exe(pid)) { return self.root(pid); }
+        let mut cur = pid;
+        for _ in 0..64 {
+            match self.parent(cur) { Some(p) if is_webview(self.exe(p)) => cur = p, _ => break }
+        }
+        cur
+    }
     /// Quem tem o RUITANO ou um app de call na árvore levaria esse som junto na captura.
     fn risky(&self) -> Vec<u32> {
         let mut v = self.ancestors(std::process::id());
@@ -330,20 +340,26 @@ pub fn windows_open() -> Vec<(String, String)> {
     v
 }
 
-/// Processo raiz do app. Com várias instâncias do mesmo programa, prefere a que está com som;
-/// no empate fica na atual, para não ficar pulando entre instâncias caladas.
+/// Processo a capturar: a raiz do app ou o WebView2 dele. Com vários (ou várias instâncias), prefere o que está com
+/// som; no empate fica no atual, para não ficar pulando entre calados.
 fn find_target(exe: &str, current: Option<u32>) -> Option<u32> {
     if forbidden(exe) { return None; }
-    let procs = Procs::snapshot();
+    choose(&Procs::snapshot(), exe, current, audio_sessions)
+}
+fn choose(procs: &Procs, exe: &str, current: Option<u32>, sessions: impl FnOnce() -> Vec<(u32, u8)>) -> Option<u32> {
     let mut roots: Vec<u32> = procs.0.iter().filter(|(_, p)| p.exe.eq_ignore_ascii_case(exe)).map(|(&pid, _)| procs.root(pid)).collect();
     roots.sort_unstable();
     roots.dedup();
     if !roots.is_empty() { let risky = procs.risky(); roots.retain(|r| !risky.contains(r) && !forbidden(procs.exe(*r))); }
-    if roots.len() < 2 { return roots.first().copied(); }
-    let sessions = audio_sessions();
-    let level = |r: u32| sessions.iter().filter(|(pid, _)| procs.root(*pid) == r).map(|(_, l)| *l as i32).max().unwrap_or(-1);
-    // Por último, a mais antiga.
-    roots.into_iter().max_by_key(|&r| (level(r), Some(r) == current, std::cmp::Reverse(created(r).unwrap_or(u64::MAX))))
+    let mut parts: Vec<u32> = procs.0.iter().filter(|(_, p)| is_webview(&p.exe)).map(|(&pid, _)| pid).filter(|&pid| roots.contains(&procs.root(pid))).map(|pid| procs.part(pid)).collect();
+    parts.extend(&roots);
+    parts.sort_unstable();
+    parts.dedup();
+    if parts.len() < 2 { return parts.first().copied(); }
+    let sessions = sessions();
+    let level = |r: u32| sessions.iter().filter(|(pid, _)| procs.part(*pid) == r).map(|(_, l)| *l as i32).max().unwrap_or(-1);
+    // Ninguém com som ainda: o WebView2, que é quem costuma tocar. Por último, o mais antigo.
+    parts.into_iter().max_by_key(|&r| (level(r), Some(r) == current, is_webview(procs.exe(r)), std::cmp::Reverse(created(r).unwrap_or(u64::MAX))))
 }
 
 // ---------------------------------------------------------------- captura
@@ -456,8 +472,8 @@ impl Drop for Mmcss {
 }
 
 fn capture(exe: &str, pid: u32, state: State, stop: HANDLE, sink: &mut dyn FnMut(&[f32])) -> windows::core::Result<End> {
-    /// Com o app calado, de quanto em quanto tempo conferir se é outra instância que está tocando.
-    const RECHECK: Duration = Duration::from_secs(5);
+    /// Com o app calado, de quanto em quanto tempo conferir se é outra parte ou instância que está tocando.
+    const RECHECK: Duration = Duration::from_secs(2);
     unsafe {
         // Avisa na hora quando o app fecha; o loopback sozinho só ficaria em silêncio.
         let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok().map(OwnedHandle);
@@ -536,6 +552,19 @@ mod tests {
         assert_eq!(p.ancestors(1007), [1005, 1003, 1001]);
     }
     #[test]
+    fn webview_e_o_alvo() {
+        let p = procs(&[(1001, 0, "explorer.exe"), (1003, 1001, "grind.exe"), (1005, 1003, "msedgewebview2.exe"), (1007, 1005, "msedgewebview2.exe"),
+            (1009, 1001, "outro.exe"), (1011, 1009, "msedgewebview2.exe"), (1013, 1001, "vlc.exe"), (1015, 1001, "vlc.exe"), (1021, 1001, "WhatsApp.Root.exe"), (1023, 1021, "msedgewebview2.exe")]);
+        let go = |exe, cur, s: &[(u32, u8)]| choose(&p, exe, cur, || s.to_vec());
+        assert_eq!(go("grind.exe", None, &[(1007, AUDIBLE)]), Some(1005), "o som sai do WebView2");
+        assert_eq!(go("grind.exe", None, &[]), Some(1005), "ainda calado");
+        assert_eq!(go("grind.exe", Some(1005), &[(1003, AUDIBLE), (1007, IDLE)]), Some(1003), "o proprio app toca");
+        assert_eq!(go("grind.exe", Some(1003), &[(1003, ACTIVE), (1007, ACTIVE)]), Some(1003), "empate nao pula");
+        assert_eq!(go("grind.exe", None, &[(1011, AUDIBLE)]), Some(1005), "WebView2 de outro app nao conta");
+        assert_eq!(go("vlc.exe", None, &[(1015, AUDIBLE)]), Some(1015), "varias instancias");
+        assert_eq!(go("WhatsApp.Root.exe", None, &[(1023, AUDIBLE)]), None, "app de call nunca");
+    }
+    #[test]
     fn quem_conta_como_ouvinte() {
         for e in ["Discord.exe", "chrome.exe", "obs64.exe", "GravadorDeSom.exe"] { assert!(counts(e, true), "{e}"); }
         for e in ["Discord.exe", "WhatsApp.Root.exe", "msedge.exe"] { assert!(counts(e, false), "{e}"); }
@@ -576,5 +605,25 @@ mod tests {
         assert!(is_browser("Chrome.EXE") && !is_browser("Spotify.exe"));
         assert!(is_self("Nitido-final.exe") && is_self("Ruitano.exe") && !is_self("Spotify.exe") && is_system("explorer.exe"));
         for e in ["explorer.exe", "Discord.exe", "nitido.exe", "voicemeeter8x64.exe"] { assert!(find_target(e, None).is_none(), "{e}"); }
+    }
+    /// `ALVOS=pid,app.exe`: nível que chega de cada um ao mesmo tempo. Só lê o nível.
+    #[test]
+    #[ignore = "usa o som do PC"]
+    fn hw_nivel_por_processo() {
+        let pids: Vec<u32> = std::env::var("ALVOS").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok().or_else(|| find_target(v.trim(), None))).collect();
+        let ts: Vec<_> = pids.into_iter().map(|pid| std::thread::spawn(move || {
+            let _com = ComGuard::new();
+            static CELL: AtomicU32 = AtomicU32::new(0);
+            let stop = Arc::new(OwnedHandle(unsafe { CreateEventW(None, true, false, None) }.unwrap()));
+            let s2 = stop.clone();
+            let timer = std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(8)); unsafe { let _ = SetEvent(s2.0); } });
+            let (mut peak, mut n) = (0f32, 0usize);
+            let r = capture("teste.exe", pid, State { cell: &CELL, id: usize::MAX }, stop.0, &mut |b| { n += b.len(); peak = b.iter().fold(peak, |m, v| m.max(v.abs())); });
+            let _ = timer.join();
+            println!("pid {pid}: pico {peak:.4}, amostras {n}, {:?}", r.err());
+        })).collect();
+        let _com = ComGuard::new();
+        for _ in 0..6 { println!("sessoes com som: {:?}", audio_sessions().iter().filter(|s| s.1 > IDLE).collect::<Vec<_>>()); std::thread::sleep(Duration::from_secs(1)); }
+        for t in ts { t.join().unwrap(); }
     }
 }
