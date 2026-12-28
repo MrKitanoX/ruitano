@@ -114,6 +114,7 @@ pub(super) fn label_value(ui: &mut Ui, p: &Pal, label: &str, value: &str, size: 
 impl App {
     pub(super) fn contents(&mut self, ui: &mut Ui, p: &Pal, hero: &Hero) {
         let lists = self.m.lists();
+        if self.tab != Tab::Voice { self.muted_bar(ui, p); }
         if self.m.save_failed() && self.tab != Tab::Voice { hint(ui, p, "Não consegui salvar suas mudanças. Vou tentar de novo."); }
         match self.tab {
             Tab::Voice => {}
@@ -121,6 +122,7 @@ impl App {
             Tab::Effects => return self.effects_tab(ui, p, hero),
             Tab::Cast => return self.cast_tab(ui, p, hero, &lists),
             Tab::Keys => return self.keys_tab(ui, p, hero),
+            Tab::Settings => return self.settings_tab(ui, p, hero, &lists),
             Tab::About => return self.about_tab(ui, p, hero),
             Tab::Profiles => return self.profiles_tab(ui, p, hero),
         }
@@ -146,8 +148,7 @@ impl App {
         label_value(ui, p, "Volume da sua voz", &if auto { "Automático".into() } else { format!("{v}%") }, 14.0);
         // mexer na barra e escolher o volume a mao
         if slider(ui, p, "volume-voz", &mut self.m.cfg.voice_volume, Scale::Gain(VOICE_MIN, VOICE_MAX), !auto) { self.m.cfg.auto_volume = false; changed = true; }
-        if self.m.live.clip.load(Relaxed) { text(ui, "Estourando: abaixe o volume do microfone no Windows.", theme::body(12.5), p.warn_fg, 1); }
-        else { text(ui, if auto { "O RUITANO cuida do volume. Mexa na barra para escolher." } else { match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 101.. => "Mais alta e mais clara, sem estourar.", _ => "Dois cliques na barra voltam para 100%." } }, theme::body(12.5), p.text2, 1); }
+        { text(ui, if auto { "O RUITANO cuida do volume. Mexa na barra para escolher." } else { match v { 100 => "Normal. Aumente se os outros ouvirem você baixo.", 101.. => "Mais alta e mais clara, sem estourar.", _ => "Dois cliques na barra voltam para 100%." } }, theme::body(12.5), p.text2, 1); }
         ui.add_space(2.0);
         changed |= switch_row(ui, p, "volume-automatico", "Volume automático", "Deixa sua voz sempre na mesma altura.", &mut self.m.cfg.auto_volume);
         line(ui, p);
@@ -163,25 +164,22 @@ impl App {
             ui.add_space(8.0);
             hint(ui, p, "Seu microfone não está mandando som. Veja se ele está ligado e sem mudo.");
         }
-        ui.add_space(3.0);
-        changed |= switch_row(ui, p, "eco", "Cancelar eco", "Para quem ouve a call em caixas de som. Com fone, deixe desligado.", &mut self.m.cfg.echo_cancel);
+        let chosen = self.m.cfg.mic_id.as_deref();
+        if lists.mics.iter().any(|m| m.wireless && chosen.map_or(m.is_default, |id| id == m.id)) {
+            ui.add_space(8.0);
+            text(ui, "Este é Bluetooth: com o microfone dele aberto, o fone toca com som de telefone. Se der, use outro microfone.", theme::body(12.5), p.text2, 3);
+        }
+        self.tune_ui(ui, p);
         line(ui, p);
 
         if let Some(c) = lists.cable.as_ref().filter(|c| c.installed) {
             self.call_mic(ui, p, &c.mic_name);
-            if let Some(mut on) = c.renamed {
-                if switch_row(ui, p, "nome-cabo", "Chamar de RUITANO", "Troca o nome do VB-CABLE no Windows inteiro. Desligue para voltar ao original.", &mut on) { let _ = self.m.cmd.send(Cmd::RenameCable(on)); }
-                if self.m.live.rename_failed.load(Relaxed) { hint(ui, p, "O Windows não deixou trocar o nome. Feche os apps de call e tente de novo."); ui.add_space(10.0); }
-            }
             line(ui, p);
         }
 
         self.profiles_row(ui, p);
         line(ui, p);
-        if switch_row(ui, p, "autostart", "Iniciar com o Windows", "", &mut self.m.cfg.autostart) {
-            self.m.set_autostart(self.m.cfg.autostart);
-            changed = true;
-        }
+        ui.add_space(8.0);
         self.footer(ui, p);
         if changed { self.m.changed(); }
     }
@@ -203,6 +201,44 @@ impl App {
         true
     }
 
+    /// Fora da aba Voz: quem esta mudo ve e resolve de qualquer lugar.
+    fn muted_bar(&mut self, ui: &mut Ui, p: &Pal) {
+        if self.m.sh.muted.load(Relaxed) == 0 { return; }
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, p.warn_bg);
+        ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Seu microfone está mudo.", theme::strong(13.5), p.warn_fg);
+        let b = Rect::from_min_size(pos2(r.right() - PAD - 116.0, r.center().y - 16.0), vec2(116.0, 32.0));
+        if button(ui, Id::unique("voltar-a-falar"), b, "Voltar a falar", p.warn_fg, p.warn_bg, p.warn_fg, p.focus) { self.m.send(Ask::Mute, 0); }
+    }
+    /// A janela pequena: estado, medidor e silenciar.
+    pub(super) fn small_ui(&mut self, ui: &mut Ui, p: &Pal, h: &Hero) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), super::SMALL.y), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, h.bg);
+        let pad = 14.0;
+        put(ui.painter(), pos2(r.left() + pad, r.top() + 6.0), galley(ui, h.title, theme::title(19.0), h.fg, r.width() - pad * 2.0 - 56.0, 1));
+        let sw = Rect::from_min_size(pos2(r.right() - pad - 44.0, r.top() + 8.0), vec2(44.0, 25.0));
+        let o = ui.interact(sw.expand(5.0), Id::unique("filtro"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&o, egui::Role::Switch, "Filtro de ruído", Some(self.m.cfg.enabled));
+        if o.clicked() { self.m.cfg.enabled = !self.m.cfg.enabled; self.m.changed(); }
+        paint_switch(ui.painter(), sw, self.m.cfg.enabled, h.fg, h.bg, h.fg);
+        let ring = if p.dark || h.bg != p.hero_on { p.focus } else { h.fg };
+        focus_ring(ui, &o, sw, 12.5, ring);
+        self.meter = None;
+        if h.meter {
+            let m = Meter { left: r.left() + pad, mid: r.top() + 72.0, width: r.width() - pad * 2.0, fg: h.fg, raw: h.raw };
+            ui.painter().add(m.shape(&self.m.live.hist.lock().unwrap()));
+            self.meter = Some(m);
+        } else { put(ui.painter(), pos2(r.left() + pad, r.top() + 44.0), galley(ui, &h.sub, theme::body(12.5), h.fg2, r.width() - pad * 2.0, 3)); }
+        let muted = self.m.sh.muted.load(Relaxed) != 0;
+        let (y, big) = (r.bottom() - 40.0, 88.0);
+        let b = Rect::from_min_max(pos2(r.left() + pad, y), pos2(r.right() - pad - big - 8.0, y + 30.0));
+        let (bg, fg) = if muted { (h.fg, h.bg) } else { (h.bg, h.fg) };
+        let edge = h.fg2.gamma_multiply(0.7);
+        if button(ui, Id::unique("mudo"), b, if muted { "Voltar a falar" } else { "Silenciar" }, bg, fg, edge, ring) { self.m.send(Ask::Mute, 0); }
+        let b = Rect::from_min_size(pos2(r.right() - pad - big, y), vec2(big, 30.0));
+        if button(ui, Id::unique("ampliar"), b, "Ampliar", h.bg, h.fg, edge, ring) { self.m.cfg.compact = false; self.m.changed(); }
+    }
+
     fn has_notice(&self, l: &Lists) -> bool {
         let (stopped, blocked, nomic, nocable) = self.m.trouble();
         stopped || blocked || nomic || nocable || l.cable.as_ref().is_some_and(|c| c.is_default_output)
@@ -218,6 +254,7 @@ impl App {
 
         let sw = Rect::from_min_size(pos2(r.right() - PAD - 68.0, r.top() + 18.0), vec2(68.0, 38.0));
         let resp = ui.interact(sw.expand(6.0), Id::unique("filtro"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&resp, egui::Role::Switch, "Filtro de ruído", Some(self.m.cfg.enabled));
         if resp.clicked() { self.m.cfg.enabled = !self.m.cfg.enabled; }
         paint_switch(ui.painter(), sw, self.m.cfg.enabled, h.fg, h.bg, h.fg);
         focus_ring(ui, &resp, sw, 19.0, if p.dark || h.bg != p.hero_on { p.focus } else { h.fg });
@@ -385,10 +422,12 @@ impl App {
     fn footer(&mut self, ui: &mut Ui, p: &Pal) {
         let (stopped, blocked, nomic, _) = self.m.trouble();
         let c = self.m.live.cpu.load(Relaxed);
+        let strain = self.m.live.strain.load(Relaxed);
         let s = if stopped || blocked || nomic { "Sem uso de processador agora".to_string() }
+            else if strain { "O PC está no limite e sua voz pode falhar. Feche algum programa.".to_string() }
             else if c == 0 { "Usando menos de 0,1% do processador".to_string() }
             else { format!("Usando {},{}% do processador", c / 10, c % 10) };
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-        ui.painter().text(pos2(r.left() + PAD, r.top() + 3.0), Align2::LEFT_TOP, s, theme::body(12.0), p.text2);
+        ui.painter().text(pos2(r.left() + PAD, r.top() + 3.0), Align2::LEFT_TOP, s, theme::body(12.0), if strain { p.warn_fg } else { p.text2 });
     }
 }

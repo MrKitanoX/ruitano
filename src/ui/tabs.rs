@@ -1,28 +1,16 @@
-//! As abas: barra, cabecalho de cada uma e as telas Efeitos, Atalhos e Sobre. Voz fica em `view.rs`, Transmitir em `pads.rs`.
+//! As abas: barra, cabecalho de cada uma e as telas Efeitos e Atalhos. Voz fica em `view.rs`, Transmitir em `pads.rs`.
 use super::{sys, theme::{self, Pal}, view::{hint, label_value, line, text}, widgets::*, App};
 use crate::{dsp::efeitos::{self, EFFECTS, MINE, ORDER}, sons::ACTS};
 use egui::{pos2, vec2, Align2, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tab { Voice, Tone, Effects, Cast, Keys, About, /** dentro de Voz, sem lugar na barra */ Profiles }
-pub const TABS: [(Tab, &str); 6] = [(Tab::Voice, "Voz"), (Tab::Tone, "Timbre"), (Tab::Effects, "Efeitos"), (Tab::Cast, "Transmitir"), (Tab::Keys, "Atalhos"), (Tab::About, "Sobre")];
+pub enum Tab { Voice, Tone, Effects, Cast, Keys, Settings, /** dentro de Ajustes, sem lugar na barra */ About, /** dentro de Voz */ Profiles }
+pub const TABS: [(Tab, &str); 6] = [(Tab::Voice, "Voz"), (Tab::Tone, "Timbre"), (Tab::Effects, "Efeitos"), (Tab::Cast, "Transmitir"), (Tab::Keys, "Atalhos"), (Tab::Settings, "Ajustes")];
 pub const BAR: f32 = 40.0;
 /// Espaco entre os cartoes das grades, que tem tres colunas.
 pub const GAP: f32 = 8.0;
 
-/// Quem fez o que o RUITANO usa. (nome, autor e papel, pagina)
-const CREDITS: [(&str, &str, &str); 7] = [
-    ("DeepFilterNet 3", "Hendrik Schröter. A rede neural que limpa a voz.", "https://github.com/Rikorose/DeepFilterNet"),
-    ("Sonora e WebRTC AEC3", "Projeto Sonora e autores do WebRTC. O cancelamento de eco.", "https://crates.io/crates/sonora-aec3"),
-    ("VB-CABLE", "VB-Audio Software. O microfone virtual, instalado à parte.", super::CABLE_SITE),
-    ("egui e winit", "Emil Ernerfeldt, rust-windowing e colaboradores. A janela.", "https://github.com/emilk/egui"),
-    ("windows-rs", "Microsoft. A ponte com o som e o sistema.", "https://github.com/microsoft/windows-rs"),
-    ("opus-pure e lewton", "Stephen Berry e RustAudio. A leitura de áudios OGG e Opus.", "https://github.com/stephenberry/opus-pure"),
-    ("Rust", "Rust Foundation e comunidade. A linguagem.", "https://www.rust-lang.org"),
-];
-/// Quem criou o RUITANO: aparece na aba Sobre.
-pub const AUTHOR: &str = "MrKitanoX";
 
 impl App {
     pub(super) fn tab_bar(&mut self, ui: &mut Ui, p: &Pal, h: &super::view::Hero) {
@@ -35,7 +23,8 @@ impl App {
         for ((t, name), w) in TABS.into_iter().zip(ws) {
             let q = Rect::from_min_max(pos2(x, r.top()), pos2(x + w, r.bottom()));
             let o = ui.interact(q.expand2(vec2(gap / 2.0 - 1.0, 0.0)), Id::unique(("aba", name)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            let on = self.tab == t || (self.tab == Tab::Profiles && t == Tab::Voice);
+            let on = self.tab == t || (self.tab == Tab::Profiles && t == Tab::Voice) || (self.tab == Tab::About && t == Tab::Settings);
+            say(&o, egui::Role::Tab, name, Some(on));
             ui.painter().text(pos2(x, q.center().y), Align2::LEFT_CENTER, name, theme::strong(13.5), if on || o.hovered() { h.fg } else { h.fg2 });
             if on { ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.bottom() - 3.0), pos2(x + w, r.bottom())), 1.5, h.fg); }
             focus_ring(ui, &o, q.shrink2(vec2(0.0, 7.0)).expand2(vec2(3.0, 0.0)), 5.0, if p.dark || h.bg != p.hero_on { p.focus } else { h.fg });
@@ -47,6 +36,7 @@ impl App {
         self.tab = t;
         self.pads.leave();
         self.sure = None;
+        self.note = None;
         self.m.live.watch.store(t == Tab::Cast, Relaxed);
         self.m.live.apps_open.store(false, Relaxed);
     }
@@ -59,8 +49,7 @@ impl App {
         let bw = side.map_or(0.0, |s| text_width(ui, s, theme::strong(13.0)) + 28.0);
         let w = r.width() - PAD * 2.0 - bw - 12.0;
         let t = galley(ui, title, theme::title(24.0), h.fg, w, 1);
-        let muted = self.m.sh.muted.load(Relaxed) != 0;
-        let s = galley(ui, if muted { "Seu microfone está mudo." } else { sub }, theme::body(13.0), h.fg2, w, 1);
+        let s = galley(ui, sub, theme::body(13.0), h.fg2, w, 1);
         put(ui.painter(), pos2(r.left() + PAD - 1.0, r.top() + 9.0), t);
         put(ui.painter(), pos2(r.left() + PAD, r.top() + 44.0), s);
         let Some(side) = side else { return false };
@@ -199,51 +188,7 @@ impl App {
         }
     }
 
-    pub(super) fn about_tab(&mut self, ui: &mut Ui, p: &Pal, h: &super::view::Hero) {
-        self.head(ui, p, h, "RUITANO", concat!("Versão ", env!("CARGO_PKG_VERSION")), None);
-        self.update_ui(ui, p, true);
-        let mut on = self.m.cfg.check_updates;
-        if switch_row(ui, p, "procurar-sozinho", "Avisar quando sair versão nova", "Procura ao abrir esta janela.", &mut on) { self.m.cfg.check_updates = on; self.m.changed(); }
-        ui.add_space(4.0);
-        line(ui, p);
-        ui.add_space(14.0);
-        text(ui, "Criado por", theme::body(12.5), p.text2, 1);
-        text(ui, AUTHOR, theme::title(24.0), p.text, 1);
-        ui.add_space(4.0);
-        text(ui, "Ideia, direção e testes. Programado com o Claude, da Anthropic.", theme::body(12.5), p.text2, 2);
-        ui.add_space(10.0);
-        text(ui, "Sua voz é tratada neste computador. Nada é gravado nem enviado. A internet só serve para procurar e baixar atualizações no GitHub.", theme::body(12.5), p.text2, 3);
-        ui.add_space(14.0);
-        line(ui, p);
-        ui.add_space(12.0);
-        text(ui, "Feito com o trabalho de", theme::strong(14.0), p.text, 1);
-        ui.add_space(4.0);
-        for (name, what, url) in CREDITS {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
-            let o = ui.interact(r, Id::unique(("credito", name)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            if o.hovered() { ui.painter().rect_filled(r, 0.0, p.hover); }
-            ui.painter().text(pos2(r.left() + PAD, r.top() + 7.0), Align2::LEFT_TOP, name, theme::strong(13.5), p.text);
-            let g = galley(ui, what, theme::body(12.0), p.text2, r.width() - PAD * 2.0 - 20.0, 1);
-            put(ui.painter(), pos2(r.left() + PAD, r.top() + 26.0), g);
-            // seta para fora: abre o site
-            let c = pos2(r.right() - PAD - 6.0, r.center().y);
-            let s = Stroke::new(1.5, p.text2);
-            ui.painter().line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], s);
-            ui.painter().line_segment([c + vec2(-2.5, -4.0), c + vec2(4.0, -4.0)], s);
-            ui.painter().line_segment([c + vec2(4.0, 2.5), c + vec2(4.0, -4.0)], s);
-            focus_ring(ui, &o, r.shrink2(vec2(PAD - 6.0, 2.0)), 6.0, p.focus);
-            if o.clicked() { sys::open_settings(url); }
-        }
-        ui.add_space(10.0);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-        let b = Rect::from_min_size(pos2(r.left() + PAD, r.top()), vec2(126.0, 34.0));
-        if button(ui, Id::unique("licencas"), b, "Ver as licenças", p.field, p.text, p.field_line, p.focus) { self.license_failed = !sys::show_text("RUITANO-licencas.txt", LICENSES); }
-        if self.license_failed { ui.add_space(8.0); hint(ui, p, "Não consegui abrir o arquivo de licenças."); }
-        ui.add_space(14.0);
-    }
 }
-/// Gerado por `tools/licencas.py`.
-const LICENSES: &str = include_str!("../../assets/licencas.txt");
 
 /// Um desenho para cada efeito: a mesma onda, do jeito que ele a deixa.
 fn wave(ui: &Ui, r: Rect, i: usize, c: egui::Color32) {

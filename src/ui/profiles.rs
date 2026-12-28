@@ -80,13 +80,18 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
         let b = Rect::from_min_size(pos2(r.left() + PAD, r.top()), vec2(222.0, 32.0));
         let x = Rect::from_min_max(pos2(b.right() + 8.0, r.top()), pos2(r.right() - PAD, r.bottom()));
-        if self.sure == Some(id) {
+        if self.sure == Some((id, true)) && !on {
+            if button(ui, Id::unique(("perfil-trocar-mesmo", id)), b, "Trocar mesmo", p.on, p.on_knob, p.on, p.focus) { self.sure = None; self.m.board.profiles[i].set = now.clone(); self.m.board_now(); }
+            if button(ui, Id::unique(("perfil-nao-trocar", id)), x, "Cancelar", p.field, p.text, p.field_line, p.focus) { self.sure = None; }
+            return;
+        }
+        if self.sure == Some((id, false)) {
             if button(ui, Id::unique(("perfil-excluir-mesmo", id)), b, "Excluir mesmo", p.warn_fg, p.warn_bg, p.warn_fg, p.focus) { self.sure = None; self.m.board.profiles.remove(i); self.m.board_now(); }
             if button(ui, Id::unique(("perfil-nao-excluir", id)), x, "Cancelar", p.field, p.text, p.field_line, p.focus) { self.sure = None; }
             return;
         }
         if on { button_off(ui, b, "Guardado como está agora", p.bg, p.text2, p.line); }
-        else if button(ui, Id::unique(("perfil-guardar", id)), b, "Trocar pelos ajustes de agora", p.field, p.text, p.field_line, p.focus) { self.m.board.profiles[i].set = now.clone(); self.m.board_now(); }
-        if button(ui, Id::unique(("perfil-excluir", id)), x, "Excluir", p.bg, p.warn_fg, p.field_line, p.focus) { self.sure = Some(id); }
+        else if button(ui, Id::unique(("perfil-guardar", id)), b, "Trocar pelos ajustes de agora", p.field, p.text, p.field_line, p.focus) { self.sure = Some((id, true)); }
+        if button(ui, Id::unique(("perfil-excluir", id)), x, "Excluir", p.bg, p.warn_fg, p.field_line, p.focus) { self.sure = Some((id, false)); }
     }
 }

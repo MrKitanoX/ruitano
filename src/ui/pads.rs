@@ -7,7 +7,7 @@ use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU32, Orderi
 /// De quem e a tecla que esta sendo definida.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot { Act(usize), Effect(usize), Pad(u32), Profile(u32), /** segurar para falar */ Talk }
-enum Done { Paths(Vec<PathBuf>), Sound(u32, String, Option<(String, f32, f32)>), Picture(u32, Option<String>), Peaks(u32, Option<(Vec<f32>, f32)>) }
+pub(super) enum Done { /** copia de seguranca gravada, e uma lida */ Saved(Result<PathBuf, String>), Back(Result<Box<crate::copia::Restored>, String>), Paths(Vec<PathBuf>), Sound(u32, String, Option<(String, f32, f32)>), Picture(u32, Option<String>), Peaks(u32, Option<(Vec<f32>, f32)>) }
 
 #[derive(Default)]
 pub struct Pads {
@@ -36,7 +36,9 @@ impl Pads {
     /// Nenhuma tecla sendo definida.
     pub fn idle(&self) -> bool { self.capture.is_none() }
     pub fn leave(&mut self) { (self.edit, self.sure, self.capture, self.refused, self.problem) = (None, false, None, None, None); }
-    fn spawn(&self, ctx: &egui::Context, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
+    /// Algo sendo lido ou gravado agora.
+    pub fn busy(&self) -> bool { self.busy.load(Relaxed) != 0 }
+    pub(super) fn spawn(&self, ctx: &egui::Context, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
         let (inbox, busy, ctx) = (self.inbox.clone(), self.busy.clone(), ctx.clone());
         busy.fetch_add(1, Relaxed);
         std::thread::spawn(move || {
@@ -50,7 +52,7 @@ impl Pads {
         if self.dialog.swap(1, Relaxed) != 0 { return; }
         let (inbox, dialog, ctx) = (self.inbox.clone(), self.dialog.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let v = sys::pick_files(picture.is_some());
+            let v = sys::pick_files(if picture.is_some() { sys::Kind::Picture } else { sys::Kind::Sound });
             dialog.store(0, Relaxed);
             if let (Some(id), Some(f)) = (picture, v.first()) {
                 let r = save_photo(id, f);
@@ -133,6 +135,8 @@ impl App {
         }
         for d in todo {
             match d {
+                Done::Saved(r) => self.backup_saved(r),
+                Done::Back(r) => self.backup_back(r),
                 Done::Paths(v) => {
                     self.pads.problem = None;
                     let room = MAX_PADS.saturating_sub(self.m.board.pads.len());

@@ -1,6 +1,6 @@
 //! Controles desenhados a mao. Todos: Tab para focar, Espaco/Enter aciona, contorno visivel no foco.
 use super::theme::{self, Pal};
-use egui::{self, epaint::text::LayoutJob, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui};
+use egui::{self, epaint::text::LayoutJob, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Key, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, Role};
 use std::sync::Arc;
 
 pub const PAD: f32 = 24.0;
@@ -32,6 +32,41 @@ pub fn paint_switch(p: &Painter, rect: Rect, on: bool, track: Color32, knob: Col
     }
 }
 
+/// O que um leitor de tela diz: o tipo, o nome e, se houver, ligado ou desligado.
+pub fn say(r: &Response, t: Role, name: &str, on: Option<bool>) {
+    r.widget_info(|| match on { Some(on) => WidgetInfo::selected(t, true, on, name), None => WidgetInfo::labeled(t, true, name) });
+}
+/// Poucas opcoes lado a lado. Devolve a que foi clicada.
+pub fn choose(ui: &mut Ui, p: &Pal, id: &str, names: &[&str], now: usize) -> Option<usize> {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let w = (r.width() - PAD * 2.0 - 6.0 * (names.len() - 1) as f32) / names.len() as f32;
+    let mut got = None;
+    for (i, n) in names.iter().enumerate() {
+        let q = Rect::from_min_size(pos2(r.left() + PAD + i as f32 * (w + 6.0), r.top()), vec2(w, 34.0));
+        let o = ui.interact(q, Id::unique((id, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        say(&o, Role::RadioButton, n, Some(i == now));
+        let (bg, fg, edge) = if i == now { (p.on, p.on_knob, p.on) } else { (if o.hovered() { p.hover } else { p.field }, p.text, p.field_line) };
+        ui.painter().rect(q, 8.0, bg, Stroke::new(1.0, edge), StrokeKind::Inside);
+        ui.painter().text(q.center(), Align2::CENTER_CENTER, n, theme::strong(13.0), fg);
+        focus_ring(ui, &o, q, 8.0, p.focus);
+        if o.clicked() && i != now { got = Some(i); }
+    }
+    got
+}
+/// Titulo, explicacao e um botao a direita.
+pub fn row_button(ui: &mut Ui, p: &Pal, id: &str, title: &str, desc: &str, label: &str) -> bool {
+    let w = ui.available_width();
+    let bw = (text_width(ui, label, theme::strong(13.0)) + 28.0).max(84.0);
+    let tw = w - PAD * 2.0 - bw - 16.0;
+    let (t, d) = (galley(ui, title, theme::strong(14.0), p.text, tw, 2), galley(ui, desc, theme::body(12.5), p.text2, tw, 3));
+    let (th, dh) = (t.size().y, d.size().y);
+    let (r, _) = ui.allocate_exact_size(vec2(w, th + dh + 25.0), Sense::hover());
+    let y = r.center().y - (th + dh + 1.0) / 2.0;
+    put(ui.painter(), pos2(r.left() + PAD, y), t);
+    put(ui.painter(), pos2(r.left() + PAD, y + th + 1.0), d);
+    let b = Rect::from_min_size(pos2(r.right() - PAD - bw, r.center().y - 17.0), vec2(bw, 34.0));
+    button_named(ui, Id::unique(id), b, label, &format!("{label}: {title}"), p.field, p.text, p.field_line, p.focus)
+}
 /// Linha inteira clicavel: titulo, explicacao e chave a direita.
 pub fn switch_row(ui: &mut Ui, p: &Pal, id: &str, title: &str, desc: &str, on: &mut bool) -> bool {
     let w = ui.available_width();
@@ -47,6 +82,7 @@ pub fn switch_row(ui: &mut Ui, p: &Pal, id: &str, title: &str, desc: &str, on: &
     put(ui.painter(), pos2(rect.left() + PAD, y), t);
     if let Some(d) = d { put(ui.painter(), pos2(rect.left() + PAD, y + h + 1.0), d); }
     if r.clicked() { *on = !*on; }
+    say(&r, Role::Switch, title, Some(*on));
     let sw = Rect::from_center_size(pos2(rect.right() - PAD - 21.0, rect.center().y), vec2(42.0, 24.0));
     paint_switch(ui.painter(), sw, *on, p.on, p.on_knob, p.off_knob);
     focus_ring(ui, &r, sw, 12.0, p.focus);
@@ -102,6 +138,7 @@ pub fn slider(ui: &mut Ui, p: &Pal, id: &str, v: &mut f32, scale: Scale, active:
         if let Scale::Db(m) = scale { if d != 0.0 { *v = (*v + d * if d.abs() < 10.0 { 0.5 } else { 0.3 }).clamp(-m, m); } }
         else if d != 0.0 { *v = ((*v * 100.0).round() + d).clamp(scale.ends().0 * 100.0, scale.ends().1 * 100.0) / 100.0; }
     }
+    r.widget_info(|| WidgetInfo::slider(true, *v as f64, id));
     let y = rect.center().y;
     let x = x0 + (x1 - x0) * scale.pos(*v);
     let (full, rest) = if active { (p.on, p.field_line) } else { (p.field_line, p.field_line) };
@@ -124,8 +161,12 @@ pub fn slider(ui: &mut Ui, p: &Pal, id: &str, v: &mut f32, scale: Scale, active:
     *v != old
 }
 
-pub fn button(ui: &mut Ui, id: Id, rect: Rect, text: &str, bg: Color32, fg: Color32, line: Color32, focus: Color32) -> bool {
+pub fn button(ui: &mut Ui, id: Id, rect: Rect, text: &str, bg: Color32, fg: Color32, line: Color32, focus: Color32) -> bool { button_named(ui, id, rect, text, text, bg, fg, line, focus) }
+/// `name`: o que um leitor de tela diz, quando o texto sozinho nao basta.
+#[allow(clippy::too_many_arguments)]
+pub fn button_named(ui: &mut Ui, id: Id, rect: Rect, text: &str, name: &str, bg: Color32, fg: Color32, line: Color32, focus: Color32) -> bool {
     let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    say(&r, Role::Button, name, None);
     let bg = if r.is_pointer_button_down_on() { bg.gamma_multiply(0.8) } else if r.hovered() { bg.gamma_multiply(0.9) } else { bg };
     ui.painter().rect(rect, 8.0, bg, Stroke::new(1.0, line), StrokeKind::Inside);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::strong(13.0), fg);
@@ -153,6 +194,7 @@ pub fn select(ui: &mut Ui, p: &Pal, id: &str, current: &str, items: &[Item], emp
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
     let rect = rect.shrink2(vec2(PAD, 0.0));
     let r = ui.interact(rect, Id::unique(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    r.widget_info(|| { let mut i = WidgetInfo::labeled(Role::ComboBox, true, id); i.current_text_value = Some(current.into()); i });
     let border = if r.hovered() { p.text2 } else { p.field_line };
     ui.painter().rect(rect, 8.0, p.field, Stroke::new(1.0, border), StrokeKind::Inside);
     let g = galley(ui, current, theme::body(14.0), p.text, rect.width() - 48.0, 1);
@@ -183,6 +225,7 @@ pub fn select(ui: &mut Ui, p: &Pal, id: &str, current: &str, items: &[Item], emp
                 if by_key && (it.selected || (i == 0 && !items.iter().any(|x| x.selected))) { o.request_focus(); }
                 if o.gained_focus() { o.scroll_to_me(None); }
                 if o.hovered() || o.has_focus() { ui.painter().rect_filled(q, 6.0, p.hover); }
+                say(&o, Role::ListBoxOption, &it.label, Some(it.selected));
                 if o.has_focus() { ui.painter().rect_stroke(q, 6.0, Stroke::new(2.0, p.focus), StrokeKind::Inside); }
                 let w = q.width() - 44.0;
                 let f = if it.selected { theme::strong(14.0) } else { theme::body(14.0) };

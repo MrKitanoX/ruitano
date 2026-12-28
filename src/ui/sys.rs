@@ -39,7 +39,8 @@ mod imp {
     }
 
     /// Caixa "Abrir" do Windows. Bloqueia a thread: chamar fora da janela. Vazio = desistiu.
-    pub fn pick_files(pictures: bool) -> Vec<std::path::PathBuf> {
+    pub fn pick_files(kind: super::Kind) -> Vec<std::path::PathBuf> {
+        use super::Kind;
         use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, *};
         unsafe {
             if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() { return Vec::new(); }
@@ -47,10 +48,11 @@ mod imp {
                 let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
                 let spec = |n, s| COMDLG_FILTERSPEC { pszName: n, pszSpec: s };
                 let all = spec(w!("Todos os arquivos"), w!("*.*"));
-                if pictures { d.SetFileTypes(&[spec(w!("Fotos"), w!("*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.avif;*.ico")), all])?; }
+                if kind == Kind::Copy { d.SetFileTypes(&[spec(w!("Cópia do RUITANO"), w!("*.copia")), all])?; }
+                else if kind == Kind::Picture { d.SetFileTypes(&[spec(w!("Fotos"), w!("*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic;*.avif;*.ico")), all])?; }
                 else { d.SetFileTypes(&[spec(w!("Sons e vídeos"), w!("*.mp3;*.wav;*.m4a;*.aac;*.ogg;*.opus;*.oga;*.flac;*.wma;*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.3gp;*.amr;*.aif;*.aiff")), all])?; }
-                d.SetTitle(if pictures { w!("Escolha uma foto") } else { w!("Escolha um ou mais sons") })?;
-                d.SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | if pictures { FILEOPENDIALOGOPTIONS(0) } else { FOS_ALLOWMULTISELECT })?;
+                d.SetTitle(match kind { Kind::Copy => w!("Escolha a cópia do RUITANO"), Kind::Picture => w!("Escolha uma foto"), Kind::Sound => w!("Escolha um ou mais sons") })?;
+                d.SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | if kind == Kind::Sound { FOS_ALLOWMULTISELECT } else { FILEOPENDIALOGOPTIONS(0) })?;
                 d.Show(main_window().map(|h| HWND(h as *mut _)))?;
                 let v = d.GetResults()?;
                 (0..v.GetCount()?).map(|i| {
@@ -60,6 +62,29 @@ mod imp {
                     Ok(s.into())
                 }).collect()
             })().unwrap_or_default();
+            CoUninitialize();
+            r
+        }
+    }
+
+    /// Caixa "Salvar como" para a copia de seguranca. Bloqueia a thread; `None` = desistiu.
+    pub fn pick_save(name: &str) -> Option<std::path::PathBuf> {
+        use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, *};
+        unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_err() { return None; }
+            let r = (|| -> windows::core::Result<std::path::PathBuf> {
+                let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+                d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Cópia do RUITANO"), pszSpec: w!("*.copia") }])?;
+                d.SetDefaultExtension(w!("copia"))?;
+                d.SetFileName(&HSTRING::from(name))?;
+                d.SetTitle(w!("Onde guardar a cópia"))?;
+                d.SetOptions(FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)?;
+                d.Show(main_window().map(|h| HWND(h as *mut _)))?;
+                let p = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let s = String::from_utf16_lossy(p.as_wide());
+                CoTaskMemFree(Some(p.0 as *const _));
+                Ok(s.into())
+            })().ok();
             CoUninitialize();
             r
         }
@@ -337,7 +362,8 @@ mod imp {
     pub fn paste_text() -> String { String::new() }
     pub fn held(_: usize) -> bool { false }
     pub fn show_text(_: &str, _: &str) -> bool { false }
-    pub fn pick_files(_: bool) -> Vec<std::path::PathBuf> { Vec::new() }
+    pub fn pick_files(_: super::Kind) -> Vec<std::path::PathBuf> { Vec::new() }
+    pub fn pick_save(_: &str) -> Option<std::path::PathBuf> { None }
     pub struct Keys;
     pub enum Pressed { None, Cancel, Key(u32) }
     impl Keys { pub fn new() -> Self { Self } pub fn poll(&mut self) -> Pressed { Pressed::None } pub fn poll_one(&mut self) -> Pressed { Pressed::None } }
@@ -357,3 +383,6 @@ mod imp {
     pub fn mic_blocked() -> bool { false }
 }
 pub use imp::*;
+/// O que a caixa "Abrir" procura.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind { Sound, Picture, Copy }

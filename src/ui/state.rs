@@ -44,6 +44,8 @@ pub struct Live {
     pub mute: AtomicBool,
     /// a voz bateu no maximo do microfone nos ultimos segundos
     pub clip: AtomicBool,
+    /// o som falhou varias vezes no ultimo minuto: o PC nao da conta
+    pub strain: AtomicBool,
     pub apps_open: AtomicBool,
     /// aba Transmitir aberta: o andamento dos sons redesenha a janela
     pub watch: AtomicBool,
@@ -100,7 +102,7 @@ impl Model {
         sh.apply(&cfg);
         let live = Arc::new(Live {
             hist: Mutex::new([(0, 0); COLS]), lists: Default::default(), visible: AtomicBool::new(true), stopped: AtomicBool::new(false), still: AtomicBool::new(false),
-            hwnd: AtomicIsize::new(0), cpu: AtomicU32::new(0), grace: AtomicBool::new(true), mute: AtomicBool::new(false), clip: AtomicBool::new(false), apps_open: AtomicBool::new(false), watch: AtomicBool::new(false), rename_failed: AtomicBool::new(false), quit: AtomicBool::new(false), tick: Default::default(),
+            hwnd: AtomicIsize::new(0), cpu: AtomicU32::new(0), grace: AtomicBool::new(true), mute: AtomicBool::new(false), clip: AtomicBool::new(false), strain: AtomicBool::new(false), apps_open: AtomicBool::new(false), watch: AtomicBool::new(false), rename_failed: AtomicBool::new(false), quit: AtomicBool::new(false), tick: Default::default(),
         });
         let (cmd, rx) = mpsc::channel();
         let _ = cmd.send(Cmd::EnsureEngine);
@@ -267,6 +269,7 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
     let (mut ensured, mut zero_since) = (Instant::now(), Instant::now());
     let (mut vis, mut round, mut calm) = (true, 0u32, 0u32);
     let (mut clips, mut heat, mut clip_at) = (sh.clipped.load(Relaxed), 0f32, None::<Instant>);
+    let (mut cuts, mut worn) = (sh.glitches.load(Relaxed), 0f32);
     // tempo sem quadros contado volta a volta: uma suspensao do PC conta como uma volta so
     let (mut stuck, mut last) = (Duration::ZERO, Instant::now());
     loop {
@@ -299,6 +302,10 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
         l.stopped.store(quieto > Duration::from_secs(8), Relaxed);
         let c = sh.clipped.load(Relaxed);
         let hits = c.wrapping_sub(std::mem::replace(&mut clips, c));
+        // falhas do som, contadas uma por volta; metade some a cada ~20 s. Uma troca de aparelho sozinha nao acusa.
+        let g = sh.glitches.load(Relaxed);
+        worn = worn * 0.9983 + (g != std::mem::replace(&mut cuts, g)) as u32 as f32;
+        l.strain.store(worn > if l.strain.load(Relaxed) { 2.0 } else { 6.0 }, Relaxed);
         if !vis { zero_since = Instant::now(); continue; }
 
         // sem microfone virtual o motor ainda mede o mic enquanto a janela esta aberta
@@ -330,7 +337,7 @@ fn pulse(l: Arc<Live>, ctx: Context, sh: &'static Shared, cmd: mpsc::Sender<Cmd>
         let state = [sh.status.load(Relaxed), sh.app_state.load(Relaxed), sh.enabled.load(Relaxed), sh.echo.load(Relaxed), sh.app_on.load(Relaxed),
             sh.config_gen.load(Relaxed), l.cpu.load(Relaxed), l.stopped.load(Relaxed) as u32, l.mute.load(Relaxed) as u32,
             still as u32, test, if (1..=3).contains(&test) { (getf(&sh.test_progress) * 120.0) as u32 } else { 0 },
-            l.clip.load(Relaxed) as u32 | sh.other_mic.load(Relaxed) << 1, sh.talking.load(Relaxed), sh.talk_key.load(Relaxed),
+            l.clip.load(Relaxed) as u32 | sh.other_mic.load(Relaxed) << 1 | (l.strain.load(Relaxed) as u32) << 2, sh.talking.load(Relaxed), sh.talk_key.load(Relaxed),
             sh.muted.load(Relaxed), sh.effect.load(Relaxed), sh.listen.load(Relaxed), sh.listen_state.load(Relaxed),
             sh.keys_bad.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),
             sh.playing.iter().fold(0, |h, p| h.wrapping_mul(31).wrapping_add(p.load(Relaxed))),

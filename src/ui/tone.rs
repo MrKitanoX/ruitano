@@ -51,6 +51,8 @@ impl App {
             changed |= slider(ui, p, id, v, Scale::Db(RANGE), true);
             ui.add_space(6.0);
         }
+        changed |= switch_row(ui, p, "p-e-s", "P e S mais suaves", "Tira o sopro do P e o chiado do S.", &mut self.m.cfg.soft_s);
+        ui.add_space(4.0);
         text(ui, "Dois cliques numa barra voltam para 0. O volume fica sempre igual entre os timbres; para falar mais alto, use o volume na aba Voz.", theme::body(12.5), p.text2, 3);
         ui.add_space(12.0);
         if changed { self.m.changed(); }

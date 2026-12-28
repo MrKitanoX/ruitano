@@ -1,4 +1,6 @@
 //! Janela do Nitido. Processo separado: existe so enquanto esta aberta.
+mod ajuste;
+mod ajustes;
 mod fake;
 mod host;
 mod pads;
@@ -19,6 +21,8 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub const TITLE: &str = "RUITANO";
 const WIDTH: f32 = 400.0;
+/// A janela pequena.
+const SMALL: egui::Vec2 = vec2(290.0, 154.0);
 
 struct App {
     m: Model,
@@ -36,14 +40,17 @@ struct App {
     /// medidor do ultimo quadro
     meter: Option<view::Meter>,
     voice: voice::VoiceTest,
+    tune: ajuste::Tune,
     tab: tabs::Tab,
     pads: pads::Pads,
     /// altura da aba Voz: vale para todas, e a janela nao pula ao trocar
     base: f32,
     copied_cmd: Option<(String, std::time::Instant)>,
     license_failed: bool,
-    /// perfil que esta para ser excluido
-    sure: Option<u32>,
+    /// perfil que esta para ser excluido ou (`true`) trocado pelos ajustes de agora
+    sure: Option<(u32, bool)>,
+    /// o que houve com a copia de seguranca: (deu errado?, texto)
+    note: Option<(bool, String)>,
     update: update::Updater,
 }
 
@@ -70,13 +77,14 @@ impl App {
         let real = fake.is_none();
         let mut pads = pads::Pads::default();
         if fake.is_some() { pads.open(std::env::var("NITIDO_EDIT").ok().and_then(|n| n.parse().ok())); }
-        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice };
+        let a = App { update: up, tab, pads, base: 0.0, copied_cmd: None, license_failed: false, sure: None, note: None, m: Model::new(ctx, sh, fake), height: 0.0, want: 0.0, room: 0, tries: 0, asked: None, resize: None, hwnd: 0, bar: None, copied: None, meter: None, voice, tune: Default::default() };
         if real && a.m.cfg.check_updates { a.update.check(ctx, true); }
         a
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        theme::wear(&ctx, &self.m.cfg);
         let p = theme::pal(&ctx);
         let hwnd = self.hwnd;
         let hero = self.m.hero(p);
@@ -86,6 +94,18 @@ impl App {
             sys::paint_titlebar(hwnd, c(hero.bg), c(hero.fg), p.dark);
         }
         self.pads_poll(&ctx);
+        self.tune_poll();
+        if self.m.cfg.compact {
+            self.small_ui(ui, p, &hero);
+            return self.fit(&ctx, hwnd, SMALL);
+        }
+        // Ctrl+Tab anda pelas abas, como no navegador
+        let turn = ctx.input_mut(|i| if i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab) { -1 } else { i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) as i32 });
+        if turn != 0 && self.pads.idle() {
+            let n = tabs::TABS.len() as i32;
+            let at = tabs::TABS.iter().position(|t| t.0 == self.tab).unwrap_or(if self.tab == tabs::Tab::About { n as usize - 1 } else { 0 }) as i32;
+            self.go(tabs::TABS[(at + turn).rem_euclid(n) as usize].0);
+        }
         self.tab_bar(ui, p, &hero);
         let full = ui.available_height();
         let tab = self.tab;
@@ -97,17 +117,17 @@ impl App {
         let h = out.inner.ceil();
         if ctx.data(|d| d.get_temp::<f32>(id)) != Some(h) { ctx.data_mut(|d| d.insert_temp(id, h)); ctx.request_repaint(); }
         if tab == tabs::Tab::Voice { self.base = h + tabs::BAR; }
-        self.fit(&ctx, hwnd, if self.base > 0.0 { self.base } else { 720.0 });
+        self.fit(&ctx, hwnd, vec2(WIDTH, if self.base > 0.0 { self.base } else { 720.0 }));
     }
 
     /// A janela tem a altura do conteudo, ate o limite da tela.
-    fn fit(&mut self, ctx: &egui::Context, hwnd: isize, h: f32) {
+    fn fit(&mut self, ctx: &egui::Context, hwnd: isize, to: egui::Vec2) {
         if hwnd == 0 { return; }
-        let now = ctx.content_rect().height();
+        let (now, h) = (ctx.content_rect().height(), to.y);
         // foi para um monitor menor, ou a barra de tarefas mudou de lugar
         let room = sys::work_area(hwnd).map_or(0, |(w, _)| w[3] - w[1]);
         if h != self.height || room != self.room { (self.height, self.room, self.tries) = (h, room, 6); }
-        else if (now - self.want).abs() < 1.5 { self.tries = 5; return; }
+        else if (now - self.want).abs() < 1.5 && (ctx.content_rect().width() - to.x).abs() < 1.5 { self.tries = 5; return; }
         // arrastar a janela na hora do ajuste faz o Windows ignorar o pedido: repete algumas vezes
         if self.tries == 0 { return; }
         let wait = std::time::Duration::from_millis(400);
@@ -122,7 +142,7 @@ impl App {
             let height = self.want * k + chrome;
             if win[1] as f32 + height > work[3] as f32 { sys::move_to(hwnd, win[0], (work[3] as f32 - height).max(work[1] as f32) as i32); }
         }
-        self.resize = Some(vec2(WIDTH, self.want));
+        self.resize = Some(vec2(to.x, self.want));
         ctx.request_repaint_after(wait);
     }
 }
@@ -185,8 +205,12 @@ mod tests {
         for _ in 0..40 { frame(&ctx, &mut app, vec![]); }
         click(&ctx, &mut app, 370.0, 312.0);
         assert_eq!((sh.auto_volume.load(Relaxed), sh.voice_gain()), (0, 4.0), "mexer na barra volta ao volume escolhido a mao");
-        click(&ctx, &mut app, 200.0, 652.0);
+        app.go(tabs::Tab::Settings);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 200.0, 104.0);
         assert_eq!(sh.echo.load(Relaxed), 1, "eco");
+        app.go(tabs::Tab::Voice);
+        frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, 200.0, 594.0); // abre a lista de microfones
         click(&ctx, &mut app, 200.0, 727.0); // terceiro item
         assert_eq!(app.m.cfg.mic_id.as_deref(), Some("b"), "microfone");
@@ -280,7 +304,7 @@ mod tests {
         click(&ctx, &mut app, WIDTH - 24.0 - 19.0, top + 18.0);
         assert_eq!(app.pads.query(), "", "o X limpa");
         app.m.board.pads = vec![crate::sons::Pad { id: 4, name: "Oi".into(), file: "x.wav".into(), ..Default::default() }];
-        for t in [tabs::Tab::Keys, tabs::Tab::About, tabs::Tab::Cast] { app.go(t); frame(&ctx, &mut app, vec![]); }
+        for t in [tabs::Tab::Keys, tabs::Tab::Settings, tabs::Tab::About, tabs::Tab::Cast] { app.go(t); frame(&ctx, &mut app, vec![]); }
         app.pads.open(Some(4));
         frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, 260.0, 134.0);

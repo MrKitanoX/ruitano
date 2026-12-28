@@ -11,6 +11,7 @@ pub fn cable_info() -> CableInfo {
     CableInfo { mic_id: String::new(), installed: std::env::var_os("NO_CABLE").is_none(), mic_name: "CABLE Output (VB-Audio Virtual Cable)".into(), is_default_output: false, only_comm: false, renamed: Some(false), off: None }
 }
 pub fn rename_cable(_ours: bool) -> bool { false }
+pub fn mic_volume_step(_: Option<&str>, _: f32) -> Option<f32> { None }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask { Play = 1, Preview, StopOne, StopAll, Mute, Filter, Effect, ToggleEffect, Reload, Seek, EffectKey, Profile }
 pub mod update {

@@ -5,7 +5,7 @@ use egui::{Context, ViewportId};
 use std::{error::Error, sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
 use winit::{
     application::ApplicationHandler, dpi::{LogicalSize, PhysicalPosition, PhysicalSize}, event::{StartCause, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop}, raw_window_handle::{HasWindowHandle, RawWindowHandle}, window::{Window, WindowButtons, WindowId},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop}, raw_window_handle::{HasWindowHandle, RawWindowHandle}, window::{Window, WindowButtons, WindowId, WindowLevel},
 };
 
 /// Altura com que a janela nasce, antes de se ajustar ao conteudo.
@@ -36,6 +36,8 @@ struct Open {
     asked: bool,
     /// se o WM_PAINT pedido nao chegar ate aqui (acontece com a janela coberta ou recem-movida), desenha sem ele
     by: Instant,
+    /// sempre na frente (janela pequena)
+    top: bool,
 }
 /// Quanto esperar pelo WM_PAINT.
 const PAINT_LATE: Duration = Duration::from_millis(40);
@@ -58,10 +60,10 @@ impl Open {
         theme::install(ctx);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         if fake.is_some() {
-            match std::env::var("NITIDO_THEME").as_deref() { Ok("light") => ctx.set_theme(egui::Theme::Light), Ok("dark") => ctx.set_theme(egui::Theme::Dark), _ => {} }
-            if let Some(z) = std::env::var("NITIDO_ZOOM").ok().and_then(|z| z.parse().ok()) { ctx.set_zoom_factor(z); }
         }
-        let zoom = ctx.zoom_factor();
+        let cfg = fake.as_ref().map_or_else(crate::config::Config::load, |f| f.config());
+        theme::wear(ctx, &cfg);
+        let zoom = cfg.zoom;
         // nasce escondida: so aparece com o primeiro quadro pronto e na altura certa
         let mut a = Window::default_attributes().with_title(TITLE).with_visible(false).with_active(fake.is_none()).with_resizable(false)
             .with_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE).with_inner_size(LogicalSize::new(WIDTH * zoom, HEIGHT * zoom));
@@ -82,7 +84,7 @@ impl Open {
         let mut app = App::new(ctx, sh, fake);
         if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) { app.hwnd = h.hwnd.get(); }
         let now = Instant::now();
-        let mut o = Self { window, input, app, raster: Raster::default(), next: None, last: now, asked: false, by: now };
+        let mut o = Self { window, input, app, raster: Raster::default(), next: None, last: now, asked: false, by: now, top: false };
         // o segundo quadro ja sai na altura final
         for _ in 0..2 { o.frame(ctx); }
         o.window.set_visible(true);
@@ -103,6 +105,8 @@ impl Open {
         let out = ctx.run_ui(raw, |ui| app.ui(ui));
         for c in &out.platform_output.commands { if let egui::OutputCommand::CopyText(t) = c { sys::copy_text(t); } }
         self.input.handle_platform_output(&self.window, out.platform_output);
+        let top = self.app.m.cfg.compact;
+        if top != std::mem::replace(&mut self.top, top) { self.window.set_window_level(if top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }); }
         let changed = self.raster.paint(ctx, out.shapes, out.textures_delta, out.pixels_per_point, theme::pal(ctx).bg, size);
         for r in &changed { sys::present(self.app.hwnd, &self.raster, Some(*r)); }
         if let Some(s) = self.app.resize.take() {
