@@ -1,4 +1,5 @@
 pub mod config;
+pub mod copia;
 pub mod dsp;
 pub mod platform;
 pub mod shared;

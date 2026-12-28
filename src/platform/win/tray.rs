@@ -667,6 +667,7 @@ pub fn run_engine(hidden: bool) {
     // Sem saber as escolhas (apertar para falar, por exemplo), o microfone começa fechado e o ícone mostra.
     if Config::lost() { s.muted.store(1, Relaxed); } else if !back { s.muted.store(0, Relaxed); }
     repair_autostart();
+    crate::copia::before_update();
     let mut cfg = Config::load();
     if cfg.autostart != autostart_enabled() { cfg.autostart = !cfg.autostart; if !Config::lost() { let _ = cfg.save(); } }
     s.apply(&cfg);
@@ -798,7 +799,7 @@ mod tests {
         let s = shared::open();
         let k = 0x7_0086; // Ctrl + Alt + Shift + F23
         let jogo = Config { effect: "minha".into(), effect_on: true, my_voice: [3., 0., 0., 0., 0.5], push_talk: true, ..Default::default() }.settings();
-        Board { keys: [k, 0, 0, 0], talk: 0xE8, profiles: vec![crate::sons::Profile { id: 4, name: "Jogo".into(), key: 0, set: jogo.clone() }], ..Default::default() }.save().unwrap();
+        Board { keys: [k, 0, 0, 0], talk: 0xE8, profiles: vec![crate::sons::Profile { id: 4, name: "Jogo".into(), set: jogo.clone(), ..Default::default() }], ..Default::default() }.save().unwrap();
         unsafe {
             let class = class_name();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() });

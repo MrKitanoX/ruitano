@@ -45,7 +45,7 @@ impl App {
         else if button(ui, Id::unique("novo-perfil"), b, "Guardar os ajustes de agora", p.on, p.on_knob, p.on, p.focus) {
             let id = self.m.board.new_profile_id();
             let name = ["Jogo", "Reunião", "Música"].into_iter().find(|n| self.m.board.find_profile(n).is_none()).map_or_else(|| format!("Perfil {id}"), str::to_string);
-            self.m.board.profiles.push(Profile { id, name, key: 0, set: now.clone() });
+            self.m.board.profiles.push(Profile { id, name, set: now.clone(), ..Default::default() });
             self.m.board_now();
         }
         ui.add_space(14.0);

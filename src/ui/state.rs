@@ -87,7 +87,7 @@ pub struct Model {
 /// Junta: campos que a janela mudou valem; o resto vem de `other` (disco, gravado tambem pela bandeja).
 fn merge(mine: &Config, base: &Config, other: Config) -> Config {
     macro_rules! m { ($($f:ident),*) => { Config { $($f: if mine.$f != base.$f { mine.$f.clone() } else { other.$f }),* } } }
-    m!(voice_volume, auto_volume, push_talk, my_voice, enabled, tone, tone_low, tone_clear, tone_air, mic_id, intensity, echo_cancel, app_audio, app_exe, app_volume, autostart, effect, effect_on, effect_amount, duck, cast_fx, pads_volume, pads_monitor, check_updates)
+    m!(voice_volume, auto_volume, push_talk, my_voice, enabled, tone, tone_low, tone_clear, tone_air, mic_id, intensity, echo_cancel, app_audio, app_exe, app_volume, autostart, effect, effect_on, effect_amount, duck, cast_fx, pads_volume, pads_monitor, check_updates, soft_s, effect_hold, toast, auto_profile, theme, accent, zoom, compact, setup_done)
 }
 
 impl Model {

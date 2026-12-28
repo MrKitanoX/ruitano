@@ -44,12 +44,29 @@ pub struct Config {
     pub pads_monitor: f32, // 0..=1
     /// procurar versao nova ao abrir a janela
     pub check_updates: bool,
+    /// amacia os estouros de P e os chiados de S
+    pub soft_s: bool,
+    /// a tecla de um efeito (ou de uma voz montada) so vale enquanto esta apertada
+    pub effect_hold: bool,
+    /// aviso na tela ao silenciar ou trocar de perfil
+    pub toast: bool,
+    /// trocar de perfil sozinho conforme o programa na frente
+    pub auto_profile: bool,
+    /// aparencia da janela: "auto", "claro" ou "escuro"; a cor; e o tamanho de tudo (1 = 100%)
+    pub theme: String,
+    pub accent: String,
+    pub zoom: f32,
+    /// a janela pequena, sempre na frente
+    pub compact: bool,
+    /// a lista "Tudo certo" ja foi dispensada
+    pub setup_done: bool,
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { voice_volume: 1.0, auto_volume: false, push_talk: false, my_voice: [0.; 5], enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, cast_fx: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true }
+        Self { voice_volume: 1.0, auto_volume: false, push_talk: false, my_voice: [0.; 5], enabled: true, tone: "natural".into(), tone_low: 0., tone_clear: 0., tone_air: 0., mic_id: None, intensity: 0.85, echo_cancel: false, app_audio: false, app_exe: None, app_volume: 0.8, autostart: false, effect: String::new(), effect_on: false, effect_amount: 0.6, duck: false, cast_fx: false, pads_volume: 0.8, pads_monitor: 0.5, check_updates: true, soft_s: false, effect_hold: false, toast: true, auto_profile: true, theme: "auto".into(), accent: "roxo".into(), zoom: 1., compact: false, setup_done: false }
     }
 }
+pub const ZOOM: (f32, f32) = (0.8, 1.6);
 /// Faixa de cada controle de `Config::my_voice`.
 pub const MY_RANGE: [(f32, f32); 5] = [(-12., 12.), (-10., 10.), (0., 1.), (0., 1.), (0., 1.)];
 /// O que um perfil guarda: como a voz sai. Aparelhos, aplicativo escolhido e preferencias da janela ficam de fora.
@@ -75,9 +92,24 @@ macro_rules! settings { ($($f:ident: $t:ty),* $(,)?) => {
     }
 } }
 settings! { voice_volume: f32, auto_volume: bool, push_talk: bool, my_voice: [f32; 5], enabled: bool, tone: String, tone_low: f32, tone_clear: f32, tone_air: f32, intensity: f32, echo_cancel: bool,
-    effect: String, effect_on: bool, effect_amount: f32, duck: bool, cast_fx: bool, app_volume: f32, pads_volume: f32, pads_monitor: f32 }
-fn defaults() -> Map<String, Value> {
-    match serde_json::to_value(Config::default()) { Ok(Value::Object(m)) => m, _ => Map::new() }
+    soft_s: bool, effect: String, effect_on: bool, effect_amount: f32, duck: bool, cast_fx: bool, app_volume: f32, pads_volume: f32, pads_monitor: f32 }
+fn defaults<T: Serialize + Default>() -> Map<String, Value> {
+    match serde_json::to_value(T::default()) { Ok(Value::Object(m)) => m, _ => Map::new() }
+}
+/// Um campo estragado (ou de tipo trocado por outra versao) volta ao padrao sozinho, sem levar os outros. Lista de
+/// tamanho fixo que cresceu ou encolheu entre versoes aproveita o que da.
+pub(crate) fn lenient<T: Serialize + serde::de::DeserializeOwned + Default>(m: Map<String, Value>) -> T {
+    let mut good = defaults::<T>();
+    for (k, v) in m {
+        let Some(old) = good.get(&k).cloned() else { good.insert(k, v); continue };
+        let v = match (v, &old) {
+            (Value::Array(mut a), Value::Array(d)) if !d.is_empty() && a.len() != d.len() => { a.truncate(d.len()); let n = a.len(); a.extend_from_slice(&d[n..]); Value::Array(a) }
+            (v, _) => v,
+        };
+        good.insert(k.clone(), v);
+        if serde_json::from_value::<T>(Value::Object(good.clone())).is_err() { good.insert(k, old); }
+    }
+    serde_json::from_value(Value::Object(good)).unwrap_or_default()
 }
 /// Antivirus, backup ou o outro processo do Nitido podem segurar o arquivo por um instante. "Em uso" (32)
 /// se resolve logo e espera ate 1 s; falta de permissao quase nunca se resolve.
@@ -103,15 +135,8 @@ impl Config {
     pub fn load() -> Self { Self::from_map(read(&Self::path())) }
     /// Ha escolhas gravadas, mas nem elas nem a copia puderam ser lidas: o que `load` devolve e so o padrao.
     pub fn lost() -> bool { let p = Self::path(); !matches!(peek(&p), Read::New | Read::Whole(_)) && !matches!(peek(&copy_of(&p)), Read::Whole(_)) }
-    /// Um campo estragado (ou de tipo trocado por outra versao) volta ao padrao sozinho, sem levar os outros.
-    fn from_map(m: Map<String, Value>) -> Self {
-        let mut good = defaults();
-        for (k, v) in m {
-            let Some(old) = good.get(&k).cloned() else { continue };
-            good.insert(k.clone(), v);
-            if serde_json::from_value::<Self>(Value::Object(good.clone())).is_err() { good.insert(k, old); }
-        }
-        let mut c: Self = serde_json::from_value(Value::Object(good)).unwrap_or_default();
+    pub(crate) fn from_map(m: Map<String, Value>) -> Self {
+        let mut c: Self = lenient(m);
         c.tidy();
         c
     }
@@ -119,6 +144,7 @@ impl Config {
     fn tidy(&mut self) {
         let c = self;
         for (v, (lo, hi)) in c.my_voice.iter_mut().zip(MY_RANGE) { *v = v.clamp(lo, hi); }
+        c.zoom = c.zoom.clamp(ZOOM.0, ZOOM.1);
         c.intensity = c.intensity.clamp(0., 1.);
         c.app_volume = c.app_volume.clamp(0., 2.);
         c.voice_volume = c.voice_volume.clamp(VOICE_MIN, VOICE_MAX);
@@ -132,7 +158,7 @@ impl Config {
         /// Campos de uma versao mais nova continuam no arquivo.
         #[derive(Serialize)]
         struct File<'a> { #[serde(flatten)] c: &'a Config, #[serde(flatten)] extra: Map<String, Value> }
-        let known = defaults();
+        let known = defaults::<Self>();
         let mut extra = match peek(p) {
             Read::Whole(m) => m,
             // presa por outro programa: quem chamou tenta de novo, em vez de perder campos que nao vimos

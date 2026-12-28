@@ -1,7 +1,9 @@
 //! Os sons do usuario e os atalhos: `sons.json` e a pasta `sons` ao lado da config. So a janela grava; o motor
 //! rele quando ela avisa. Audio e foto sao copias: mover ou apagar o arquivo original nao estraga nada.
 use crate::dsp::efeitos::EFFECTS;
+use crate::config::lenient;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Lado da foto guardada (quadrada, RGBA com alfa pre-multiplicado, sem cabecalho).
@@ -32,9 +34,16 @@ pub struct Pad {
     pub restart: bool,
     /// fica no comeco da grade
     pub fav: bool,
+    /// som de fundo: repete, nao conta no limite de sons juntos e "Parar todos os sons" nao o tira
+    pub back: bool,
+    /// nome da categoria; vazio = nenhuma
+    pub group: String,
+    /// campos de uma versao mais nova: voltam para o arquivo como vieram
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
 }
 impl Default for Pad {
-    fn default() -> Self { Self { id: 0, name: String::new(), file: String::new(), photo: None, volume: 1., level: 1., secs: 0., start: 0., end: 0., key: 0, repeat: false, restart: false, fav: false } }
+    fn default() -> Self { Self { id: 0, name: String::new(), file: String::new(), photo: None, volume: 1., level: 1., secs: 0., start: 0., end: 0., key: 0, repeat: false, restart: false, fav: false, back: false, group: String::new(), more: Map::new() } }
 }
 /// O menor trecho que da para escolher.
 pub const MIN_CLIP: f32 = 0.2;
@@ -62,11 +71,16 @@ pub const ACTS: [(Act, &str, &str); 4] = [
 /// Um conjunto de ajustes com nome, para trocar de uma vez.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Profile { pub id: u32, pub name: String, pub key: u32, pub set: crate::config::Settings }
+pub struct Profile { pub id: u32, pub name: String, pub key: u32, pub set: crate::config::Settings, /** programa que o liga sozinho ("jogo.exe"); vazio = nenhum */ pub app: String, #[serde(flatten)] pub more: Map<String, Value> }
 pub const MAX_PROFILES: usize = 8;
+/// Uma "Minha voz" guardada: os controles de `Config::my_voice` com nome e tecla.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Board { /** tecla de falar (um codigo do Windows, sem Ctrl nem Alt); 0 = nenhuma */ pub talk: u32, pub profiles: Vec<Profile>, /** o numero de um perfil excluido nao volta: um botao do Stream Deck ainda pode aponta-lo */ pub next_profile: u32, pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32>, #[serde(skip)] pub disk: Disk }
+pub struct Voice { pub id: u32, pub name: String, pub key: u32, pub set: [f32; 5], #[serde(flatten)] pub more: Map<String, Value> }
+pub const MAX_VOICES: usize = 12;
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Board { /** tecla de falar (um codigo do Windows, sem Ctrl nem Alt); 0 = nenhuma */ pub talk: u32, pub profiles: Vec<Profile>, /** o numero de um perfil excluido nao volta: um botao do Stream Deck ainda pode aponta-lo */ pub next_profile: u32, pub next_id: u32, pub pads: Vec<Pad>, /** teclas na ordem de `ACTS` */ pub keys: [u32; 4], /** efeito (identificador) -> tecla */ pub effect_keys: std::collections::BTreeMap<String, u32>, pub voices: Vec<Voice>, pub next_voice: u32, /** categoria -> tecla que sorteia um som dela */ pub group_keys: std::collections::BTreeMap<String, u32>, #[serde(flatten)] pub more: Map<String, Value>, #[serde(skip)] pub disk: Disk }
 /// De onde a lista veio. So uma lista lida por inteiro pode dizer que arquivo da pasta esta sobrando.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Disk { /** ainda nao havia lista */ #[default] New, Whole, /** existe, mas outro programa a segurava: nao gravar por cima */ Unread }
@@ -96,7 +110,7 @@ impl Board {
     pub fn again() -> Self { Self::load_at(&path(), false) }
     fn load_at(at: &Path, wait: bool) -> Self {
         let read = |p: &Path| if wait { crate::config::retry(|| std::fs::read(p)) } else { std::fs::read(p) };
-        let parse = |b: Vec<u8>| serde_json::from_slice::<Self>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).ok().map(|v| Self { disk: Disk::Whole, ..v });
+        let parse = |b: Vec<u8>| serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).ok().and_then(Self::from_map).map(|v| Self { disk: Disk::Whole, ..v });
         // Sumiu ou estragou: vale a copia da ultima lista gravada.
         let copy = || read(&at.with_extension("bak")).ok().and_then(parse).unwrap_or_default();
         let mut v = match read(at) {
@@ -110,6 +124,9 @@ impl Board {
         };
         v.pads.retain(|p| p.id != 0 && inside(&p.file).is_some());
         v.pads.truncate(MAX_PADS);
+        v.voices.retain(|p| p.id != 0);
+        v.voices.truncate(MAX_VOICES);
+        for p in &mut v.voices { for (x, (lo, hi)) in p.set.iter_mut().zip(crate::config::MY_RANGE) { *x = if x.is_finite() { x.clamp(lo, hi) } else { 0. } } }
         v.profiles.retain(|p| p.id != 0);
         v.profiles.truncate(MAX_PROFILES);
         if v.talk > 255 { v.talk = 0 }
@@ -123,12 +140,28 @@ impl Board {
         if let Some(m) = v.pads.iter().map(|p| p.id).chain(used).max() { v.next_id = v.next_id.max(m.saturating_add(1)); }
         v
     }
+    /// Um som, perfil ou voz com um campo estranho perde so o campo, e nunca leva os outros. `None` = nao e uma lista nossa.
+    pub(crate) fn from_map(mut m: Map<String, Value>) -> Option<Self> {
+        let mut list = |k: &str| match m.remove(k) { None => Some(vec![]), Some(Value::Array(a)) => Some(a.into_iter().filter_map(|v| if let Value::Object(o) = v { Some(o) } else { None }).collect::<Vec<_>>()), _ => None };
+        let (pads, profiles, voices) = (list("pads")?, list("profiles")?, list("voices")?);
+        let mut b: Self = lenient(m);
+        b.pads = pads.into_iter().map(lenient).collect();
+        b.voices = voices.into_iter().map(lenient).collect();
+        b.profiles = profiles.into_iter().map(|mut o| {
+            let set = match o.remove("set") { Some(Value::Object(s)) => lenient(s), _ => Default::default() };
+            Profile { set, ..lenient(o) }
+        }).collect();
+        Some(b)
+    }
     /// Junta o que foi feito enquanto a lista do disco nao podia ser lida.
     pub fn join(mut self, new: Self) -> Self {
         self.next_id = self.next_id.max(new.next_id);
         self.pads.extend(new.pads);
         for (a, b) in self.keys.iter_mut().zip(new.keys) { if b != 0 { *a = b } }
         self.effect_keys.extend(new.effect_keys);
+        self.group_keys.extend(new.group_keys);
+        for mut v in new.voices { v.id = self.new_voice_id(); self.voices.push(v); }
+        self.voices.truncate(MAX_VOICES);
         if new.talk != 0 { self.talk = new.talk }
         for mut p in new.profiles { p.id = self.new_profile_id(); self.profiles.push(p); }
         self.profiles.truncate(MAX_PROFILES);
@@ -178,12 +211,37 @@ impl Board {
         self.next_profile = id + 1;
         id
     }
+    pub fn voice(&self, id: u32) -> Option<&Voice> { self.voices.iter().find(|v| v.id == id) }
+    pub fn find_voice(&self, s: &str) -> Option<&Voice> {
+        let low = plain(s.trim());
+        self.voices.iter().find(|v| plain(&v.name) == low).or_else(|| s.trim().parse().ok().and_then(|n| self.voice(n)))
+    }
+    pub fn new_voice_id(&mut self) -> u32 {
+        let id = self.voices.iter().map(|v| v.id + 1).max().unwrap_or(1).max(self.next_voice);
+        self.next_voice = id + 1;
+        id
+    }
+    /// As categorias em uso, na ordem em que aparecem.
+    pub fn groups(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = vec![];
+        for p in &self.pads { if !p.group.is_empty() && !v.contains(&p.group.as_str()) { v.push(&p.group) } }
+        v
+    }
+    /// Um som qualquer da categoria (todas, se vazia), menos `last` quando ha outro. `r` = numero ao acaso.
+    pub fn draw(&self, group: &str, last: u32, r: u32) -> Option<u32> {
+        let g = plain(group.trim());
+        let all: Vec<u32> = self.pads.iter().filter(|p| !p.back && (g.is_empty() || plain(&p.group) == g)).map(|p| p.id).collect();
+        let v: Vec<u32> = if all.len() > 1 { all.into_iter().filter(|i| *i != last).collect() } else { all };
+        (!v.is_empty()).then(|| v[r as usize % v.len()])
+    }
     pub fn effect_key(&self, id: &str) -> u32 { self.effect_keys.get(id).copied().unwrap_or(0) }
     /// Quem ja usa a tecla.
     pub fn owner(&self, key: u32) -> Option<String> {
         if key == 0 { return None }
         if key == self.talk { return Some("Tecla para falar".into()) }
         if let Some(p) = self.profiles.iter().find(|p| p.key == key) { return Some(p.name.clone()) }
+        if let Some(p) = self.voices.iter().find(|p| p.key == key) { return Some(p.name.clone()) }
+        if let Some(g) = self.group_keys.iter().find(|g| *g.1 == key) { return Some(format!("Sortear {}", g.0)) }
         self.keys.iter().position(|k| *k == key).map(|i| ACTS[i].1.to_string()).or_else(|| EFFECTS.iter().find(|e| self.effect_key(e.0) == key).map(|e| e.1.to_string()))
             .or_else(|| self.pads.iter().find(|p| p.key == key).map(|p| p.name.clone()))
     }
@@ -201,7 +259,7 @@ mod tests {
     }
     #[test]
     fn arquivo_e_busca() {
-        let b = Board { next_profile: 2, talk: 0x56, profiles: vec![Profile { id: 1, name: "Reunião".into(), key: 0x7A, ..Default::default() }], disk: Disk::Whole, next_id: 2, keys: [0x2_0070, 0, 0, 0], effect_keys: [("robo".to_string(), 0x7E)].into(), pads: vec![Pad { id: 7, name: "Buzina".into(), file: "som-7.mp3".into(), volume: 9., key: 0x7C, ..Default::default() }, Pad { id: 8, file: "..\\fora.mp3".into(), ..Default::default() }] };
+        let b = Board { voices: vec![], next_voice: 0, group_keys: Default::default(), more: Map::new(), next_profile: 2, talk: 0x56, profiles: vec![Profile { id: 1, name: "Reunião".into(), key: 0x7A, ..Default::default() }], disk: Disk::Whole, next_id: 2, keys: [0x2_0070, 0, 0, 0], effect_keys: [("robo".to_string(), 0x7E)].into(), pads: vec![Pad { id: 7, name: "Buzina".into(), file: "som-7.mp3".into(), volume: 9., key: 0x7C, ..Default::default() }, Pad { id: 8, file: "..\\fora.mp3".into(), ..Default::default() }] };
         std::fs::create_dir_all(dir()).unwrap();
         b.save().unwrap();
         let r = Board::load();
@@ -220,6 +278,24 @@ mod tests {
         let j = b.clone().join(Board { profiles: vec![p(3, "Novo")], ..Default::default() });
         assert_eq!((j.profiles.iter().map(|p| p.id).collect::<Vec<_>>(), j.talk), (vec![3, 5, 7], 0x56), "o 6 ja foi de alguem");
         assert_eq!(serde_json::from_str::<Board>(r#"{"next_id":2,"keys":[1,2,3,4]}"#).unwrap().talk, 0, "lista antiga");
+    }
+    /// Lista de outra versao: mais teclas, campos novos e um som com campo estranho.
+    #[test]
+    fn lista_de_outra_versao() {
+        let m = serde_json::from_str(r#"{"next_id":9,"futuro":{"a":1},"keys":[1,2,3,4,5,6],"talk":"x","pads":[{"id":3,"name":"A","file":"som-3.mp3","volume":"alto","cor":7},5],"profiles":[{"id":2,"name":"P","set":{"intensity":0.5,"my_voice":[1.0,2.0],"tone":4}}],"voices":[{"id":1,"set":[1,2,3,4,5,6]}]}"#).unwrap();
+        let b = Board::from_map(m).unwrap();
+        assert_eq!((b.keys, b.talk, b.pads.len(), b.pads[0].volume, b.pads[0].name.as_str()), ([1, 2, 3, 4], 0, 1, 1., "A"));
+        assert_eq!((b.profiles[0].set.intensity, b.profiles[0].set.my_voice, b.profiles[0].set.tone.as_str(), b.voices[0].set), (0.5, [1., 2., 0., 0., 0.], "natural", [1., 2., 3., 4., 5.]));
+        let s = serde_json::to_value(&b).unwrap();
+        assert_eq!((s["futuro"]["a"].as_i64(), s["pads"][0]["cor"].as_i64()), (Some(1), Some(7)), "o que nao conhecemos volta para o arquivo");
+        assert!(Board::from_map(serde_json::from_str(r#"{"pads":3}"#).unwrap()).is_none());
+    }
+    #[test]
+    fn sorteio_por_categoria() {
+        let pad = |id, g: &str, back| Pad { id, group: g.into(), back, ..Default::default() };
+        let b = Board { pads: vec![pad(1, "Memes", false), pad(2, "Memes", false), pad(3, "Chuva", true), pad(4, "", false)], ..Default::default() };
+        assert_eq!((b.groups(), b.draw("memes", 1, 7), b.draw("MEMES", 2, 7), b.draw("Chuva", 0, 1), b.draw("nada", 0, 1)), (vec!["Memes", "Chuva"], Some(2), Some(1), None, None));
+        assert!((0..9).all(|r| b.draw("", 4, r).is_some_and(|i| i < 3)));
     }
     #[test]
     fn busca_e_favoritos() {

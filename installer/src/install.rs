@@ -287,6 +287,13 @@ pub fn uninstall(ctx: &Ctx, settings: bool, progress: Progress) -> Result<Remove
             if ["som-", "foto-"].iter().any(|p| n.to_string_lossy().starts_with(p)) { del(&f.path()); }
         }
         let _ = fs::remove_dir(&sons);
+        // As cópias de versões anteriores.
+        let old = ctx.appdata.join("copias");
+        for d in fs::read_dir(&old).into_iter().flatten().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("antes-da-")) {
+            for n in ["config.json", "sons.json"] { del(&d.path().join(n)); }
+            let _ = fs::remove_dir(d.path());
+        }
+        let _ = fs::remove_dir(&old);
         let _ = fs::remove_dir(&ctx.appdata); // só se ficou vazia
     }
     remove_driver_files(ctx);
