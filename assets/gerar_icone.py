@@ -2,7 +2,7 @@
 O desenho e um "i" agudo no meio de duas barras de medidor: voz nitida entre o som ao redor."""
 from pathlib import Path
 from PIL import Image, ImageDraw
-AMARELO, TINTA = (255, 209, 26, 255), (20, 23, 26, 255)
+FUNDO, TINTA = (116, 48, 220, 255), (255, 255, 255, 255)
 AQUI = Path(__file__).parent
 
 def desenha(n):
@@ -13,7 +13,7 @@ def desenha(n):
     # nos tamanhos pequenos, tudo cai em pixels inteiros para nao borrar
     q = lambda v: max(1, round(v * n)) * k
     m = 0 if n <= 24 else q(0.03)
-    d.rounded_rectangle([m, m, s - 1 - m, s - 1 - m], radius=0.23 * s, fill=AMARELO)
+    d.rounded_rectangle([m, m, s - 1 - m, s - 1 - m], radius=0.23 * s, fill=FUNDO)
     w = q(0.125)
     if (n * k - w) % (2 * k): w += k  # centraliza a haste no pixel
     x = (s - w) // 2

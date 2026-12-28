@@ -110,7 +110,7 @@ fn seek_bar(ui: &mut Ui, p: &Pal, id: Id, r: Rect, at: f32, pad: &Pad, (full, re
 fn clock(s: f32) -> String { let s = s.round().max(1.0) as u32; format!("{}:{:02}", s / 60, s % 60) }
 /// Cor de quem nao tem foto: (fundo, letra).
 fn tint(id: u32) -> (Color32, Color32) {
-    const T: [(u32, u32); 6] = [(0xFFD11A, 0x14171A), (0x1F5F5B, 0xE6F4F1), (0xE8603C, 0x1D0A04), (0x2B4C8C, 0xE8EEFA), (0xB9D66B, 0x1B230A), (0x6E3B6E, 0xF8EAF7)];
+    const T: [(u32, u32); 6] = [(0x7430DC, 0xFFFFFF), (0x1F5F5B, 0xE6F4F1), (0xE8603C, 0x1D0A04), (0x2B4C8C, 0xE8EEFA), (0xB9D66B, 0x1B230A), (0xFFD11A, 0x14171A)];
     let c = |h: u32| Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
     let (a, b) = T[id as usize % T.len()];
     (c(a), c(b))

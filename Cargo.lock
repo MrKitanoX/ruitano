@@ -1668,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "nitido"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "deep_filter",
  "egui",

@@ -36,8 +36,8 @@ pub fn silent(ctx: &Ctx, mode: Mode) -> i32 {
 // ---------------------------------------------------------------- cores (as mesmas da janela do RUITANO)
 
 struct Pal { bg: u32, text: u32, text2: u32, field: u32, line: u32, on: u32, on_fg: u32, on_hover: u32, hover: u32, track: u32, bar: u32, warn_bg: u32, warn_fg: u32, note_bg: u32, note_fg: u32, focus: u32 }
-const LIGHT: Pal = Pal { bg: 0xF5F6F4, text: 0x14171A, text2: 0x555D61, field: 0xFFFFFF, line: 0x848C8B, on: 0x14171A, on_fg: 0xFFD11A, on_hover: 0x2C3237, hover: 0xEBEDEA, track: 0xDEE1DE, bar: 0x14171A, warn_bg: 0xFFDFD4, warn_fg: 0x7E230C, note_bg: 0xFFD11A, note_fg: 0x14171A, focus: 0x1660C9 };
-const DARK: Pal = Pal { bg: 0x121517, text: 0xEDF0EE, text2: 0xA0A9AC, field: 0x1C2124, line: 0x657074, on: 0xFFD11A, on_fg: 0x14171A, on_hover: 0xFFDD55, hover: 0x272C2F, track: 0x272C2F, bar: 0xFFD11A, warn_bg: 0x42190F, warn_fg: 0xFFC1AD, note_bg: 0x25220F, note_fg: 0xFFD11A, focus: 0x86B7FF };
+const LIGHT: Pal = Pal { bg: 0xF7F5FA, text: 0x1A1424, text2: 0x5D5668, field: 0xFFFFFF, line: 0x8B8398, on: 0x4C1D95, on_fg: 0xFFFFFF, on_hover: 0x5E2AB0, hover: 0xEEEAF4, track: 0xE1DCE8, bar: 0x4C1D95, warn_bg: 0xFFDFD4, warn_fg: 0x7E230C, note_bg: 0x7430DC, note_fg: 0xFFFFFF, focus: 0x1660C9 };
+const DARK: Pal = Pal { bg: 0x141119, text: 0xF0EDF5, text2: 0xA9A2B5, field: 0x1F1A27, line: 0x706880, on: 0xB48CFF, on_fg: 0x1A1424, on_hover: 0xC6A8FF, hover: 0x2B2634, track: 0x2B2634, bar: 0xB48CFF, warn_bg: 0x42190F, warn_fg: 0xFFC1AD, note_bg: 0x2A1A4A, note_fg: 0xD0B5FF, focus: 0x86B7FF };
 
 fn is_dark() -> bool {
     match THEME.load(Relaxed) { 1 => return false, 2 => return true, _ => {} }
@@ -193,9 +193,9 @@ fn paint(s: &mut State, hwnd: HWND) -> windows::core::Result<()> {
         rt.Clear(Some(&rgb(p.bg)));
         // Marca: a mesma forma do ícone (build.rs).
         let (lx, ly, ls) = (M, 32.0, 44.0);
-        color(0xFFD11A);
+        color(0x7430DC);
         rt.FillRoundedRectangle(&rr(rect(lx, ly, lx + ls, ly + ls), ls * 0.24), &b);
-        color(0x14171A);
+        color(0xFFFFFF);
         for (i, h) in [0.10f32, 0.22, 0.31, 0.18, 0.08].iter().enumerate() {
             let cx = lx + ls * (0.22 + 0.14 * i as f32);
             rt.FillRoundedRectangle(&rr(rect(cx - ls * 0.04, ly + ls * (0.5 - h), cx + ls * 0.04, ly + ls * (0.5 + h)), ls * 0.04), &b);

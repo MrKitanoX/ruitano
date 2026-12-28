@@ -160,7 +160,7 @@ fn version() -> Vec<u8> {
     node("VS_VERSION_INFO", false, &fixed, 52, &[node("StringFileInfo", true, &[], 0, &[table]), trans])
 }
 
-/// Quadrado amarelo com cinco barras de som em tinta. Mesma forma desenhada em `ui.rs`.
+/// Quadrado roxo com cinco barras de som brancas. Mesma forma desenhada em `ui.rs`.
 fn icon(size: u32) -> Vec<u8> {
     let n = size as usize;
     let mut b = Vec::new();
@@ -184,7 +184,7 @@ fn icon(size: u32) -> Vec<u8> {
                 }
             } }
             let mix = |bg: f32, fg: f32| if cov == 0 { 0 } else { (bg + (fg - bg) * ink as f32 / cov as f32).round() as u8 };
-            b.extend([mix(26.0, 26.0), mix(209.0, 23.0), mix(255.0, 20.0), (cov * 255 / (K * K)) as u8]);
+            b.extend([mix(220.0, 255.0), mix(48.0, 255.0), mix(116.0, 255.0), (cov * 255 / (K * K)) as u8]);
         }
     }
     b.extend(vec![0u8; (n + 31) / 32 * 4 * n]); // máscara AND vazia: vale o alfa

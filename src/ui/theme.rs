@@ -1,4 +1,4 @@
-//! Cores e letras. Identidade: tinta e amarelo. Claro: bloco amarelo com tinta; escuro: tinta com luz amarela.
+//! Cores e letras. Identidade: roxo. Claro: bloco roxo com branco; escuro: noite roxa com luz lilas.
 use egui::{self, epaint::text::VariationCoords, Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::Arc;
 
@@ -28,15 +28,15 @@ pub struct Pal {
 }
 const fn c(h: u32) -> Color32 { Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8) }
 pub const LIGHT: Pal = Pal {
-    dark: false, bg: c(0xF5F6F4), line: c(0xDEE1DE), text: c(0x14171A), text2: c(0x555D61), field: c(0xFFFFFF), field_line: c(0x848C8B),
-    hover: c(0xEBEDEA), on: c(0x14171A), on_knob: c(0xFFD11A), off_knob: c(0x6C7477),
-    hero_on: c(0xFFD11A), hero_on_fg: c(0x14171A), hero_on_fg2: c(0x4A3F0E), hero_on_raw: c(0xC79D00), hero_off: c(0xE2E5E2),
+    dark: false, bg: c(0xF7F5FA), line: c(0xE1DCE8), text: c(0x1A1424), text2: c(0x5D5668), field: c(0xFFFFFF), field_line: c(0x8B8398),
+    hover: c(0xEEEAF4), on: c(0x4C1D95), on_knob: c(0xFFFFFF), off_knob: c(0x736B80),
+    hero_on: c(0x7430DC), hero_on_fg: c(0xFFFFFF), hero_on_fg2: c(0xEADFFF), hero_on_raw: c(0xAE84F2), hero_off: c(0xE5E1EB),
     warn_bg: c(0xFFDFD4), warn_fg: c(0x7E230C), focus: c(0x1660C9),
 };
 pub const DARK: Pal = Pal {
-    dark: true, bg: c(0x121517), line: c(0x272C2F), text: c(0xEDF0EE), text2: c(0xA0A9AC), field: c(0x1C2124), field_line: c(0x657074),
-    hover: c(0x1A1F21), on: c(0xFFD11A), on_knob: c(0x14171A), off_knob: c(0x98A1A4),
-    hero_on: c(0x25220F), hero_on_fg: c(0xFFD11A), hero_on_fg2: c(0xD3C68E), hero_on_raw: c(0x7A6716), hero_off: c(0x1C2124),
+    dark: true, bg: c(0x141119), line: c(0x2B2634), text: c(0xF0EDF5), text2: c(0xA9A2B5), field: c(0x1F1A27), field_line: c(0x706880),
+    hover: c(0x1D1825), on: c(0xB48CFF), on_knob: c(0x1A1424), off_knob: c(0xA098AD),
+    hero_on: c(0x2A1A4A), hero_on_fg: c(0xD0B5FF), hero_on_fg2: c(0xC0AEE0), hero_on_raw: c(0x6B4FA8), hero_off: c(0x1F1A27),
     warn_bg: c(0x42190F), warn_fg: c(0xFFC1AD), focus: c(0x86B7FF),
 };
 pub fn pal(ctx: &egui::Context) -> &'static Pal { if ctx.theme() == egui::Theme::Dark { &DARK } else { &LIGHT } }
