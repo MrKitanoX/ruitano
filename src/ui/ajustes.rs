@@ -150,7 +150,9 @@ impl App {
         ui.add_space(4.0);
         text(ui, "Ideia, direção e testes. Programado com o Claude, da Anthropic.", theme::body(12.5), p.text2, 2);
         ui.add_space(10.0);
-        text(ui, "Sua voz é tratada neste computador. Nada é gravado nem enviado. A internet só serve para procurar e baixar atualizações no GitHub.", theme::body(12.5), p.text2, 3);
+        text(ui, "Sua voz é tratada neste computador. Ela não é enviada a ninguém, e só fica guardado o som que você mandar gravar. A internet só serve para procurar e baixar atualizações no GitHub.", theme::body(12.5), p.text2, 4);
+        ui.add_space(6.0);
+        text(ui, "Código aberto, com a licença MIT: qualquer pessoa pode ler, usar e mudar.", theme::body(12.5), p.text2, 2);
         ui.add_space(14.0);
         line(ui, p);
         ui.add_space(12.0);

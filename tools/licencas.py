@@ -18,13 +18,16 @@ for i in sorted(vistos, key=lambda i: pk[i]['name']):
     d = os.path.dirname(p['manifest_path'])
     nome = f"{p['name']} {p['version']} ({p['license']})"
     fs = [f for f in sorted(os.listdir(d)) if re.match(r'(LICEN[SC]E|COPYING|NOTICE|COPYRIGHT|UNLICENSE)', f, re.I) and os.path.isfile(os.path.join(d, f))]
+    # as fontes trazem a licenca ao lado do arquivo da letra
+    fontes = os.path.join(d, 'fonts')
+    if 'font' in p['name'] and os.path.isdir(fontes): fs += [os.path.join('fonts', f) for f in sorted(os.listdir(fontes)) if f.endswith('.txt')]
     if not fs: faltam.append(nome + ', ' + (', '.join(p['authors']) or 'autores do projeto') + ', ' + (p['repository'] or ''))
     for f in fs:
         t = open(os.path.join(d, f), encoding='utf8', errors='replace').read().replace('\r\n', '\n').strip()
         # o mesmo texto com outra quebra de linha conta como um so
-        textos.setdefault(re.sub(r'\s+', ' ', t), (t, []))[1].append(nome)
+        textos.setdefault(re.sub(r'\s+', ' ', t), (t, []))[1].append(nome + (f' - {os.path.basename(f)}' if f.startswith('fonts') else ''))
 risco = '=' * 78
-s = ['RUITANO: licenças dos componentes usados', '',
+s = ['RUITANO', '', open(os.path.join(raiz, 'LICENSE'), encoding='utf8').read().strip(), '', risco, '', 'Licenças dos componentes usados', '',
      'O RUITANO usa os projetos de código aberto abaixo. Obrigado a cada autor.',
      'O modelo DeepFilterNet3 (Hendrik Schröter) é distribuído sob MIT ou Apache-2.0.',
      'O VB-CABLE é da VB-Audio Software, tem licença própria e é instalado à parte.', '']

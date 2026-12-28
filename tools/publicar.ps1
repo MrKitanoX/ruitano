@@ -24,6 +24,13 @@ Invoke-Step 'Programa' { cargo build --release }
 Push-Location installer
 try { Invoke-Step 'Testes do instalador' { cargo test }; Invoke-Step 'Instalador' { cargo build --release } } finally { Pop-Location }
 
+# As duas ficam juntas para a assinatura cobrir exatamente o que sobe.
+$sai = Join-Path (Get-Location) "target\publicar-$Versao"
+New-Item -ItemType Directory -Force $sai | Out-Null
+Copy-Item 'target\release\Ruitano.exe', 'installer\target\release\Ruitano-Setup.exe' $sai -Force
+$chave = Join-Path $env:USERPROFILE 'Documents\RUITANO-chaves\principal.chave'
+Invoke-Step 'Assinatura' { cargo run --release --example assinar -- assinar $chave $Versao $sai }
+
 Invoke-Step 'Arquivos que mudaram' { git add -A; git status --short }
 git diff --cached --quiet
 if ($LASTEXITCODE -ne 0) { Invoke-Step 'Guardar' { git commit -q -m "RUITANO $Versao" } }
@@ -31,6 +38,6 @@ Invoke-Step 'Enviar o codigo' { git push -q origin main }
 $ponto = git rev-parse HEAD
 $arq = New-TemporaryFile
 [IO.File]::WriteAllText($arq, $Notas)
-Invoke-Step 'Publicar a versao' { gh release create "v$Versao" 'target\release\Ruitano.exe' 'installer\target\release\Ruitano-Setup.exe' --target $ponto --title "RUITANO $Versao" --notes-file $arq }
+Invoke-Step 'Publicar a versao' { gh release create "v$Versao" "$sai\Ruitano.exe" "$sai\Ruitano-Setup.exe" "$sai\Ruitano.assinatura" --target $ponto --title "RUITANO $Versao" --notes-file $arq }
 Remove-Item $arq
 Write-Host "Pronto: a versao $Versao esta no ar." -ForegroundColor Green
